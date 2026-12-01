@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "manmantan"
+version = "1.0.0"
+description = "漫漫弹：本地音频转谱与 MusicXML 导出工具"
+readme = "README.md"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+  "PySide6>=6.8,<7",
+]
+
+[project.optional-dependencies]
+packaging = [
+  "pyinstaller>=6.11,<7",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/manmantan"]
+
+[tool.uv]
+environments = [
+  "sys_platform == 'darwin' and platform_machine in ['arm64', 'x86_64']",
+  "sys_platform == 'win32' and platform_machine == 'AMD64'",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003"]
