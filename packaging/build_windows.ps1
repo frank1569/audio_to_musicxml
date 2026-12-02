@@ -3,7 +3,7 @@ param(
   [switch]$RuntimeOnly,
   [string]$RuntimeUrls = "",
   [string]$PythonVersion = "3.12.10",
-  [string]$PipIndex = "https://mirrors.cloud.tencent.com/pypi/simple/"
+  [string]$PipIndex = "https://pypi.org/simple"
 )
 
 $ErrorActionPreference = "Stop"
@@ -49,12 +49,12 @@ else {
   & $python $getPip --no-warn-script-location
 
   Write-Host "==> Installing CPU PyTorch"
-  & $python -m pip install --no-warn-script-location `
+  & $python -m pip install --no-warn-script-location --retries 5 --timeout 120 `
     --index-url https://download.pytorch.org/whl/cpu `
     "torch==2.6.0" "torchaudio==2.6.0"
 
   Write-Host "==> Installing transcription dependencies"
-  & $python -m pip install --no-warn-script-location --index-url $PipIndex `
+  & $python -m pip install --no-warn-script-location --retries 5 --timeout 120 --index-url $PipIndex `
     "numpy==1.26.4" `
     "scipy==1.13.1" `
     "transformers==4.57.6" `
@@ -129,7 +129,9 @@ $buildPython = Join-Path $buildVenv "Scripts\python.exe"
 if (-not (Test-Path $buildPython)) {
   & python -m venv $buildVenv
 }
-& $buildPython -m pip install --no-warn-script-location --index-url $PipIndex pyinstaller PySide6
+# 只要 Essentials：Addons / WebEngine 等 170MB 依赖用不上，还会拖慢构建、拉高失败率
+& $buildPython -m pip install --no-warn-script-location --retries 5 --timeout 120 `
+  --index-url $PipIndex "pyinstaller" "PySide6-Essentials==6.8.3"
 
 $spec = Join-Path $root "packaging\jianpu_win.spec"
 & $buildPython -m PyInstaller $spec `
