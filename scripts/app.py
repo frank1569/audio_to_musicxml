@@ -170,6 +170,48 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _stream_to_part(url: str, part: Path, offset: int, expect: int | None,
+                    emit, cancel: threading.Event) -> None:
+    """把 url 从 offset 起写进 part 文件，期间回流进度。"""
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "JianpuAssistant/1.0",
+        "Accept": "*/*",
+    })
+    if offset:
+        req.add_header("Range", f"bytes={offset}-")
+    with urllib.request.urlopen(req, timeout=45) as resp:
+        if offset and resp.status != 206:
+            offset = 0
+            part.unlink(missing_ok=True)
+        length = int(resp.headers.get("Content-Length") or 0)
+        total = expect or (length + offset) or None
+        done = offset
+        started = time.time()
+        tick = 0.0
+        with part.open("ab" if offset else "wb") as fh:
+            while True:
+                if cancel.is_set():
+                    raise _Cancelled()
+                block = resp.read(1 << 20)
+                if not block:
+                    break
+                fh.write(block)
+                done += len(block)
+                now = time.time()
+                if now - tick >= 0.3:
+                    tick = now
+                    speed = (done - offset) / max(1e-6, now - started)
+                    shown = _human_size(done)
+                    if total:
+                        emit("rt_progress",
+                             f"正在下载运行环境 {shown} / {_human_size(total)}"
+                             f" · {_human_size(speed)}/s",
+                             done / total)
+                    else:
+                        emit("rt_progress",
+                             f"正在下载运行环境 {shown} · {_human_size(speed)}/s", None)
+
+
 def download_runtime_archive(spec: dict, dest: Path, emit, cancel: threading.Event) -> bool:
     """带断点续传与多镜像回退地下载运行时归档，回流进度。"""
     urls = spec.get("urls") or []
@@ -182,43 +224,18 @@ def download_runtime_archive(spec: dict, dest: Path, emit, cancel: threading.Eve
         if expect and offset >= expect:
             break
         try:
-            req = urllib.request.Request(url, headers={
-                "User-Agent": "JianpuAssistant/1.0",
-                "Accept": "*/*",
-            })
-            if offset:
-                req.add_header("Range", f"bytes={offset}-")
-            with urllib.request.urlopen(req, timeout=45) as resp:
-                if offset and resp.status != 206:
-                    offset = 0
+            try:
+                _stream_to_part(url, part, offset, expect, emit, cancel)
+            except _Cancelled:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                if offset:
+                    # 有些 CDN 不支持 Range，续传会直接报错；丢掉半截文件从头再试一次
+                    emit("log", f"续传失败（{exc}），改为从头下载")
                     part.unlink(missing_ok=True)
-                length = int(resp.headers.get("Content-Length") or 0)
-                total = expect or (length + offset) or None
-                done = offset
-                started = time.time()
-                tick = 0.0
-                with part.open("ab" if offset else "wb") as fh:
-                    while True:
-                        if cancel.is_set():
-                            raise _Cancelled()
-                        block = resp.read(1 << 20)
-                        if not block:
-                            break
-                        fh.write(block)
-                        done += len(block)
-                        now = time.time()
-                        if now - tick >= 0.3:
-                            tick = now
-                            speed = (done - offset) / max(1e-6, now - started)
-                            shown = _human_size(done)
-                            if total:
-                                emit("rt_progress",
-                                     f"正在下载运行环境 {shown} / {_human_size(total)}"
-                                     f" · {_human_size(speed)}/s",
-                                     done / total)
-                            else:
-                                emit("rt_progress",
-                                     f"正在下载运行环境 {shown} · {_human_size(speed)}/s", None)
+                    _stream_to_part(url, part, 0, expect, emit, cancel)
+                else:
+                    raise
             got = part.stat().st_size if part.is_file() else 0
             if expect and got != expect:
                 emit("log", f"文件不完整（{_human_size(got)} / {_human_size(expect)}），继续尝试其他镜像")

@@ -19,13 +19,15 @@ Windows 版不能在 macOS 上交叉编译，统一用 GitHub Actions 构建（�
 3. 改了运行时依赖（torch / transformers / 新增 pip 包）：勾上 `rebuild_runtime`，会先重建
    `runtime_win.zip` 上传到 Release 的 `runtime-win-v1`，并把大小与 sha256 合进清单再打 exe。
 
-构建完成后下载 artifact：
+构建完成后可以直接从滚动 Release 下载（推荐）：
 
 ```text
-JianpuAssistant-windows-x64/JianpuAssistant-windows-x64.zip
+https://github.com/frank1569/audio_to_musicxml/releases/download/win-latest/JianpuAssistant-windows-x64.zip
 ```
 
-解压运行 `JianpuAssistant\JianpuAssistant.exe` 即可。
+也可以在 Actions 页面下载 artifact `JianpuAssistant-windows-x64`（保留 14 天）。
+
+解压后运行 `JianpuAssistant\JianpuAssistant.exe` 即可。
 
 打 `v` 开头的 tag 也会触发构建，并自动把 zip 挂到该 tag 的 Release 上。
 
