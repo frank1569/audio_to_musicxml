@@ -1,26 +1,95 @@
-# 漫漫弹
+# 简谱助手
 
 音频转谱工作台。选择一首歌曲，自动提取主旋律并导出 MusicXML 乐谱文件，可用 MuseScore、Finale、Dorico 等打谱软件打开。
 
 ## 使用
 
-1. 打开 `漫漫弹.dmg`，把「漫漫弹」拖进「应用程序」。
-2. 首次启动时，程序会自动安装运行环境（约 1–2 分钟，只需一次）。
-3. 接着下载转谱模型：谱面分析模型（约 2.6 GB）与节拍分析模型（约 77 MB）。界面会实时显示下载进度。
-4. 模型就绪后，选择音频文件，可调整 BPM 与拍号，点击「开始转谱」。转换过程分两阶段显示进度。
-5. 完成后点击「打开结果文件夹」即可拿到 `.musicxml` 文件。
+1. 打开 `简谱助手.dmg`，把「简谱助手」拖进「应用程序」。
+2. 启动后界面按四步引导推进，顶部步骤条显示当前进度：
 
-模型和运行环境存放在 `~/Library/Application Support/ManManTan/`，卸载时删除该目录即可清理全部数据。
+   | 步骤 | 内容 | 说明 |
+   |---|---|---|
+   | ① 运行环境 | 下载并安装 Python 运行时 | 约 295 MB，含 PyTorch |
+   | ② 转谱模型 | 下载谱面分析 + 节拍分析模型 | 约 2.7 GB，显示实时字节进度 |
+   | ③ 选择音频 | 拖入或点选音频，可设 BPM 与拍号 | 支持 MP3 / WAV / M4A / FLAC |
+   | ④ 导出 MusicXML | 生成曲谱并打开所在文件夹 | 可直接导入打谱软件 |
+
+3. 已完成的步骤会打勾，下次启动自动跳到尚未完成的那一步。
+4. 下载支持断点续传与多镜像回退；下载中断后重新点击即可从断点继续。
+5. 第 3 步的「解析线程」可调节转谱时使用的 CPU 线程数，默认「自动」＝按物理核数。线程数超过物理核数反而会更慢，机器 CPU 越强转谱越快（双核老机器上 4 分钟音频约需 13 分钟）。
+
+安装包本体约 38 MB；运行环境与模型存放在 `~/Library/Application Support/JianpuAssistant/`，下载一次后可离线使用，卸载时删除该目录即可清理全部数据。
+
+## 体积
+
+| 项目 | 体积 |
+|---|---|
+| `简谱助手.dmg`（含 app） | 约 38 MB |
+| app 解压后 | 约 86 MB |
+| 首次下载的运行时 | 约 295 MB |
+| 转谱模型 | 约 2.7 GB（魔搭主源，20 MB/s 以上） |
+
+早期版本把 295 MB 运行时直接塞进 app，安装包 358 MB。现在改成首次启动按清单下载，包体降到 38 MB。
+
+## 打包（macOS）
+
+```bash
+# 一次性准备构建环境
+python3 -m venv .buildenv
+.buildenv/bin/pip install pyinstaller PySide6-Essentials
+
+# 生成/更新运行时下载清单（上传归档后执行）
+.buildenv/bin/python packaging/make_manifest.py \
+  --archive resources/runtime.tar.gz --platform macos \
+  --url https://www.modelscope.cn/datasets/panghu01/jianpu-assistant-runtime/resolve/master/runtime-macos.tar.gz
+
+# 打包 + 生成 DMG
+./packaging/build_mac.sh
+```
+
+产物在 `dist_lite/`：`简谱助手.app` 与 `简谱助手.dmg`。
+
+打包后自检（不打开界面，直接输出运行环境与模型状态；加 `JIANPU_SELFTEST_PREPARE=1` 会真实走一遍下载安装）：
+
+```bash
+"dist_lite/简谱助手.app/Contents/MacOS/简谱助手" --selftest /tmp/selftest.json
+cat /tmp/selftest.json
+```
+
+### 运行时归档怎么发
+
+运行时归档（`resources/runtime.tar.gz`，295 MB）托管在魔搭（ModelScope）数据集仓库：
+
+```text
+数据集：https://www.modelscope.cn/datasets/panghu01/jianpu-assistant-runtime
+下载地址：https://www.modelscope.cn/datasets/panghu01/jianpu-assistant-runtime/resolve/master/runtime-macos.tar.gz
+```
+
+重新上传（运行时代码有更新时）：
+
+```bash
+PYTHONPATH=/tmp/mslib .buildenv/bin/python packaging/upload_runtime_modelscope.py \
+  --token <ModelScope 访问令牌> --file resources/runtime.tar.gz --name runtime-macos.tar.gz
+```
+
+清单支持多个镜像地址，程序按顺序尝试、失败自动切换；换源后记得重新生成清单并重新打包。
+
+临时换下载源调试可以不重新打包，直接设环境变量：
+
+```bash
+JIANPU_RUNTIME_URL="https://your-cdn/runtime-macos.tar.gz" \
+JIANPU_RUNTIME_SIZE=308986834 \
+"dist_lite/简谱助手.app/Contents/MacOS/简谱助手"
+```
 
 ## Windows 测试版
 
-Windows 版使用同一套 SheetSage2 / MERT 转谱流程，当前仅供测试。  
-Windows exe 不能从 macOS 直接打包，需要在 Windows x64 环境构建：
+Windows 版使用同一套 SheetSage2 / MERT 转谱流程，当前仅供测试。exe 不能从 macOS 直接打包，需要在 Windows x64 环境构建：
 
-1. 将项目推送到 GitHub；
-2. 在 Actions 中运行 `Build Windows exe`；
-3. 下载 artifact `ManManTan-windows-x64`；
-4. 解压后运行 `ManManTan.exe`。
+1. 在 Windows 上运行 `packaging\build_windows.ps1`（不带参数）生成 `resources/runtime_win.zip`，上传到魔搭并用 `make_manifest.py --platform windows` 登记；
+2. 将项目推送到 GitHub；
+3. 在 Actions 中运行 `Build Windows exe`（CI 用 `-SkipRuntime`，只打 exe，几分钟完成）；
+4. 下载 artifact `JianpuAssistant-windows-x64`，解压后运行 `JianpuAssistant.exe`（首次启动同样会下载运行时）。
 
 详细步骤见 `packaging/README-windows.md`。
 
@@ -31,16 +100,19 @@ MP3、WAV、M4A、AAC、FLAC。
 ## 说明
 
 - 全部在本地运行，音频不会上传到任何服务器。
-- 源码为漫漫弹独立实现，仅调用公开的上游模型，不依赖其他桌面项目源码。
-- 首次下载模型需要联网，之后可完全离线使用。
+- 源码为简谱助手独立实现，仅调用公开的上游模型，不依赖其他桌面项目源码。
+- 首次下载运行环境与模型需要联网，之后可完全离线使用。
+- 模型下载源顺序：魔搭（ModelScope）→ HF 镜像 → 上游原站；单个源 20 秒内下不到 3% 会自动切换下一个。
 - 转谱由 AI 模型完成，复杂编曲可能存在识别误差，建议导入打谱软件后再人工校对。
 
 ## 项目结构
 
-- `scripts/app.py` — 漫漫弹界面与主流程
-- `src/manmantan/` — 独立的模型管理、分析流程与 MusicXML 导出模块
-- `packaging/manmantan.spec` — Mac 打包配置
-- `packaging/manmantan_win.spec` — Windows 打包配置
-- `packaging/build_windows.ps1` — Windows 嵌入式运行时与 exe 构建脚本
-- `.github/workflows/build-windows.yml` — GitHub Actions 自动构建配置
-- `漫漫弹.dmg` — Mac 安装包
+- `scripts/app.py` — 界面、运行时下载与主流程
+- `src/jianpu/` — 模型管理、分析流程与 MusicXML 导出
+- `packaging/jianpu_lite.spec` — macOS 瘦身版打包配置
+- `packaging/jianpu_win.spec` — Windows 瘦身版打包配置
+- `packaging/build_mac.sh` — macOS 打包 + DMG
+- `packaging/make_manifest.py` — 生成运行时下载清单
+- `packaging/upload_runtime.sh` — 上传运行时到 GitHub Releases
+- `.github/workflows/build-windows.yml` — Windows 自动构建
+- `简谱助手.dmg` — macOS 安装包（38 MB）

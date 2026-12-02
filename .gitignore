@@ -1,0 +1,29 @@
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.buildenv/
+.venv/
+
+# 构建产物
+build_lite/
+dist_lite/
+build_windows/
+release_windows/
+.pyinstaller-cache/
+*.dmg
+*.spec.bak
+
+# 运行时归档（体积大，走 Release / 魔搭，不进仓库）
+resources/*.tar.gz
+resources/*.zip
+windows_runtime_entry.json
+
+# 本地数据
+.workbuddy/

@@ -1,4 +1,7 @@
 param(
+  [switch]$SkipRuntime,
+  [switch]$RuntimeOnly,
+  [string]$RuntimeUrls = "",
   [string]$PythonVersion = "3.12.10",
   [string]$PipIndex = "https://mirrors.cloud.tencent.com/pypi/simple/"
 )
@@ -12,87 +15,140 @@ $runtime = Join-Path $work "runtime"
 $resources = Join-Path $root "resources"
 $dist = Join-Path $work "dist"
 $release = Join-Path $root "release_windows"
-
-Write-Host "==> Preparing Windows embedded runtime"
-if (Test-Path $work) { Remove-Item $work -Recurse -Force }
-New-Item -ItemType Directory -Force -Path $runtime, $resources, $dist, $release | Out-Null
-
-$embedZip = Join-Path $work "python-embed.zip"
-$embedUrl = "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip"
-Invoke-WebRequest -Uri $embedUrl -OutFile $embedZip
-Expand-Archive -Path $embedZip -DestinationPath $runtime -Force
-
-$shortVersion = ($PythonVersion -replace '^(\d+)\.(\d+).*', '$1$2')
-$pth = Join-Path $runtime "python$shortVersion._pth"
-if (-not (Test-Path $pth)) {
-  throw "Cannot find python$shortVersion._pth in embedded runtime"
-}
-$pthLines = Get-Content $pth
-$pthLines = $pthLines | ForEach-Object {
-  if ($_ -match '^#import site') { 'import site' } else { $_ }
-}
-if ($pthLines -notcontains 'Lib\site-packages') { $pthLines += 'Lib\site-packages' }
-if ($pthLines -notcontains 'import site') { $pthLines += 'import site' }
-Set-Content -Path $pth -Value $pthLines -Encoding ASCII
-
-$python = Join-Path $runtime "python.exe"
-$getPip = Join-Path $work "get-pip.py"
-Invoke-WebRequest -Uri "https://bootstrap.pypa.io/get-pip.py" -OutFile $getPip
-& $python $getPip --no-warn-script-location
-
-Write-Host "==> Installing CPU PyTorch"
-& $python -m pip install --no-warn-script-location `
-  --index-url https://download.pytorch.org/whl/cpu `
-  "torch==2.6.0" "torchaudio==2.6.0"
-
-Write-Host "==> Installing transcription dependencies"
-& $python -m pip install --no-warn-script-location --index-url $PipIndex `
-  "numpy==1.26.4" `
-  "scipy==1.13.1" `
-  "transformers==4.57.6" `
-  "huggingface-hub==0.36.2" `
-  "safetensors==0.8.0" `
-  "accelerate" `
-  "sentencepiece" `
-  "einops" `
-  "regex" `
-  "tqdm" `
-  "mir-eval" `
-  "beat-this==1.1.0" `
-  "soxr" `
-  "pretty-midi" `
-  "mido" `
-  "pydantic" `
-  "av" `
-  "sounddevice" `
-  "qrcode" `
-  "imageio-ffmpeg"
-
 $runtimeZip = Join-Path $resources "runtime_win.zip"
-if (Test-Path $runtimeZip) { Remove-Item $runtimeZip -Force }
-Compress-Archive -Path (Join-Path $runtime '*') -DestinationPath $runtimeZip -CompressionLevel Optimal
+
+if ($SkipRuntime) {
+  Write-Host "==> Skipping runtime build (runtime_win.zip is downloaded on first run)"
+}
+else {
+  Write-Host "==> Preparing Windows embedded runtime (Python $PythonVersion)"
+  if (Test-Path $work) { Remove-Item $work -Recurse -Force }
+  New-Item -ItemType Directory -Force -Path $runtime, $resources | Out-Null
+
+  $embedZip = Join-Path $work "python-embed.zip"
+  $embedUrl = "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip"
+  Invoke-WebRequest -Uri $embedUrl -OutFile $embedZip
+  Expand-Archive -Path $embedZip -DestinationPath $runtime -Force
+
+  $shortVersion = ($PythonVersion -replace '^(\d+)\.(\d+).*', '$1$2')
+  $pth = Join-Path $runtime "python$shortVersion._pth"
+  if (-not (Test-Path $pth)) {
+    throw "Cannot find python$shortVersion._pth in embedded runtime"
+  }
+  $pthLines = Get-Content $pth
+  $pthLines = $pthLines | ForEach-Object {
+    if ($_ -match '^#import site') { 'import site' } else { $_ }
+  }
+  if ($pthLines -notcontains 'Lib\site-packages') { $pthLines += 'Lib\site-packages' }
+  if ($pthLines -notcontains 'import site') { $pthLines += 'import site' }
+  Set-Content -Path $pth -Value $pthLines -Encoding ASCII
+
+  $python = Join-Path $runtime "python.exe"
+  $getPip = Join-Path $work "get-pip.py"
+  Invoke-WebRequest -Uri "https://bootstrap.pypa.io/get-pip.py" -OutFile $getPip
+  & $python $getPip --no-warn-script-location
+
+  Write-Host "==> Installing CPU PyTorch"
+  & $python -m pip install --no-warn-script-location `
+    --index-url https://download.pytorch.org/whl/cpu `
+    "torch==2.6.0" "torchaudio==2.6.0"
+
+  Write-Host "==> Installing transcription dependencies"
+  & $python -m pip install --no-warn-script-location --index-url $PipIndex `
+    "numpy==1.26.4" `
+    "scipy==1.13.1" `
+    "transformers==4.57.6" `
+    "huggingface-hub==0.36.2" `
+    "safetensors==0.8.0" `
+    "accelerate" `
+    "sentencepiece" `
+    "einops" `
+    "regex" `
+    "tqdm" `
+    "mir-eval" `
+    "beat-this==1.1.0" `
+    "soxr" `
+    "pretty-midi" `
+    "mido" `
+    "pydantic" `
+    "av" `
+    "psutil" `
+    "sounddevice" `
+    "qrcode" `
+    "imageio-ffmpeg"
+
+  Write-Host "==> Smoke test runtime"
+  & $python -c "import torch, transformers, av, scipy, psutil; print('torch', torch.__version__, 'transformers', transformers.__version__, 'av', av.__version__)"
+  if ($LASTEXITCODE -ne 0) { throw "runtime smoke test failed" }
+
+  Write-Host "==> Packing runtime_win.zip"
+  if (Test-Path $runtimeZip) { Remove-Item $runtimeZip -Force }
+  # .NET 的压缩比 Compress-Archive 快很多，也更适合上千个文件
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  [System.IO.Compression.ZipFile]::CreateFromDirectory(
+    $runtime, $runtimeZip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+
+  $size = (Get-Item $runtimeZip).Length
+  $sha = (Get-FileHash -Path $runtimeZip -Algorithm SHA256).Hash.ToLower()
+
+  $urls = @()
+  if ($RuntimeUrls) {
+    $urls = $RuntimeUrls -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+  }
+  if ($urls.Count -eq 0) {
+    $repo = $env:GITHUB_REPOSITORY
+    if (-not $repo) { $repo = "frank1569/audio_to_musicxml" }
+    $urls = @("https://github.com/$repo/releases/download/runtime-win-v1/runtime_win.zip")
+  }
+
+  $entry = [ordered]@{
+    name   = "runtime_win.zip"
+    size   = $size
+    sha256 = $sha
+    urls   = $urls
+  }
+  $entryPath = Join-Path $root "windows_runtime_entry.json"
+  $entry | ConvertTo-Json -Depth 5 | Set-Content -Path $entryPath -Encoding UTF8
+
+  Write-Host ("RUNTIME_SIZE=" + $size)
+  Write-Host ("RUNTIME_SHA256=" + $sha)
+  Write-Host ("RUNTIME_ZIP=" + $runtimeZip)
+  Write-Host ("RUNTIME_ENTRY=" + $entryPath)
+  Write-Host ("压缩后 {0:N1} MB" -f ($size / 1MB))
+}
+
+if ($RuntimeOnly) {
+  Write-Host "==> RuntimeOnly, skip app packaging"
+  exit 0
+}
 
 Write-Host "==> Building PyInstaller app"
+New-Item -ItemType Directory -Force -Path $work, $dist, $release | Out-Null
 $buildVenv = Join-Path $work "buildvenv"
-& python -m venv $buildVenv
 $buildPython = Join-Path $buildVenv "Scripts\python.exe"
+if (-not (Test-Path $buildPython)) {
+  & python -m venv $buildVenv
+}
 & $buildPython -m pip install --no-warn-script-location --index-url $PipIndex pyinstaller PySide6
 
-$spec = Join-Path $root "packaging\manmantan_win.spec"
+$spec = Join-Path $root "packaging\jianpu_win.spec"
 & $buildPython -m PyInstaller $spec `
   --distpath $dist `
   --workpath (Join-Path $work "pyinstaller") `
   --noconfirm
 
-$appDir = Join-Path $dist "ManManTan"
-$releaseApp = Join-Path $release "ManManTan"
+$appDir = Join-Path $dist "JianpuAssistant"
+if (-not (Test-Path $appDir)) { throw "PyInstaller output missing: $appDir" }
+
+$releaseApp = Join-Path $release "JianpuAssistant"
 if (Test-Path $releaseApp) { Remove-Item $releaseApp -Recurse -Force }
 Copy-Item -Path $appDir -Destination $releaseApp -Recurse -Force
 
-$releaseZip = Join-Path $release "ManManTan-windows-x64.zip"
+$releaseZip = Join-Path $release "JianpuAssistant-windows-x64.zip"
 if (Test-Path $releaseZip) { Remove-Item $releaseZip -Force }
 Compress-Archive -Path $releaseApp -DestinationPath $releaseZip -CompressionLevel Optimal
 
 Write-Host "==> Done"
-Write-Host "EXE: $releaseApp\ManManTan.exe"
+Write-Host "EXE: $releaseApp\JianpuAssistant.exe"
 Write-Host "ZIP: $releaseZip"
+Write-Host ("ZIP_SIZE=" + (Get-Item $releaseZip).Length)

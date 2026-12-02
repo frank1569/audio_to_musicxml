@@ -1,13 +1,71 @@
-name: Build Windows exe
+name: Build Windows package
 
 on:
   workflow_dispatch:
+    inputs:
+      rebuild_runtime:
+        description: "重新构建 Windows 运行时（约 25 分钟；只改界面/代码时不用勾）"
+        type: boolean
+        default: false
   push:
     tags:
       - "v*"
 
+permissions:
+  contents: write
+
 jobs:
-  build-windows:
+  # 可选：重建 Windows 运行环境（Python 嵌入式 + torch CPU + 依赖）
+  runtime:
+    if: github.event_name == 'workflow_dispatch' && inputs.rebuild_runtime
+    runs-on: windows-latest
+    env:
+      MS_TOKEN: ${{ secrets.MODELSCOPE_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build Windows runtime
+        shell: pwsh
+        run: |
+          $urls = "${{ vars.WINDOWS_RUNTIME_URLS }}"
+          .\packaging\build_windows.ps1 -RuntimeOnly -RuntimeUrls "$urls"
+          Get-Content windows_runtime_entry.json
+
+      - name: Publish runtime to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: runtime-win-v1
+          name: "Windows runtime v1"
+          body: "简谱助手 Windows 运行环境，程序首次启动时自动下载并解压。"
+          files: resources/runtime_win.zip
+          overwrite_files: true
+          fail_on_unmatched_files: true
+
+      - name: Mirror runtime to ModelScope (optional)
+        if: env.MS_TOKEN != ''
+        shell: pwsh
+        run: |
+          python -m pip install --quiet modelscope
+          python packaging/upload_runtime_modelscope.py --token $env:MS_TOKEN `
+            --file resources/runtime_win.zip --name runtime_win.zip --repo jianpu-assistant-runtime
+
+      - name: Upload manifest entry
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-runtime-entry
+          path: windows_runtime_entry.json
+          retention-days: 30
+
+  # 打 exe：若上面重建了运行时，就把它的大小/校验值合进清单再打包
+  package:
+    needs: [runtime]
+    if: always() && (needs.runtime.result == 'success' || needs.runtime.result == 'skipped')
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -18,14 +76,40 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Download runtime manifest entry
+        if: needs.runtime.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-runtime-entry
+          path: .
+
+      - name: Merge runtime entry into manifest
+        if: needs.runtime.result == 'success'
+        shell: python
+        run: |
+          import json, pathlib
+          manifest = pathlib.Path("resources/runtime_manifest.json")
+          data = json.loads(manifest.read_text(encoding="utf-8"))
+          entry = json.loads(pathlib.Path("windows_runtime_entry.json").read_text(encoding="utf-8-sig"))
+          data.setdefault("archives", {})["windows"] = entry
+          manifest.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          print("windows 条目:", json.dumps(entry, ensure_ascii=False))
+          print(manifest.read_text(encoding="utf-8"))
+
       - name: Build Windows package
         shell: pwsh
-        run: |
-          .\packaging\build_windows.ps1
+        run: .\packaging\build_windows.ps1 -SkipRuntime
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ManManTan-windows-x64
+          name: JianpuAssistant-windows-x64
           path: release_windows/*
           retention-days: 14
+
+      - name: Attach zip to release (tag builds)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release_windows/JianpuAssistant-windows-x64.zip
+          overwrite_files: true

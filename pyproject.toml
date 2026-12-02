@@ -3,9 +3,9 @@ requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
-name = "manmantan"
+name = "jianpu"
 version = "1.0.0"
-description = "漫漫弹：本地音频转谱与 MusicXML 导出工具"
+description = "简谱助手：本地音频转谱与 MusicXML 导出工具"
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
 dependencies = [
@@ -18,7 +18,7 @@ packaging = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/manmantan"]
+packages = ["src/jianpu"]
 
 [tool.uv]
 environments = [

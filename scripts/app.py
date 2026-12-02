@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""漫漫弹 · 音频转谱工作台
+"""简谱助手 · 音频转谱工作台
 
 向导式桌面工具：首次启动下载模型（带进度），模型就绪后选择音频转谱（带进度），
-导出 MusicXML。界面基于 PySide6，转谱流程由项目自带的 manmantan 模块实现。
+导出 MusicXML。界面基于 PySide6，转谱流程由项目自带的 jianpu 模块实现。
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import queue
@@ -14,12 +15,14 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
+import urllib.request
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SRC = ROOT / "src"
 
-BRAND = "漫漫弹"
+BRAND = "简谱助手"
 MODEL_KEYS = ("score_analysis", "beat")
 MODEL_LABELS = {"score_analysis": "谱面分析模型", "beat": "节拍分析模型"}
 MODEL_HINTS = {
@@ -48,46 +51,274 @@ RUNTIME_DEPS = [
 PIP_INDEX = "https://mirrors.cloud.tencent.com/pypi/simple/"
 
 
+def src_root() -> Path:
+    """打包后源码位于 _MEIPASS/src；开发态位于项目 src/。"""
+    for base in (resource_root(), ROOT):
+        candidate = base / "src"
+        if (candidate / "jianpu" / "__init__.py").is_file():
+            return candidate
+    return ROOT / "src"
+
+
+def resource_root() -> Path:
+    """打包后指向 _MEIPASS，开发态指向项目 resources/。"""
+    if getattr(sys, "frozen", False):
+        return Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
+    return ROOT / "resources"
+
+
+def platform_key() -> str:
+    if sys.platform == "darwin":
+        return "macos"
+    if sys.platform == "win32":
+        return "windows"
+    return "linux"
+
+
+def runtime_spec() -> dict | None:
+    """读取运行环境下载清单；可用环境变量覆盖，便于临时换镜像。"""
+    override = os.environ.get("JIANPU_RUNTIME_URL") or os.environ.get("MANMANTAN_RUNTIME_URL")
+    if override:
+        default_name = "runtime_win.zip" if platform_key() == "windows" else "runtime-macos.tar.gz"
+        return {
+            "urls": [u.strip() for u in override.split(",") if u.strip()],
+            "sha256": (os.environ.get("JIANPU_RUNTIME_SHA256") or os.environ.get("MANMANTAN_RUNTIME_SHA256") or "").lower() or None,
+            "size": int(os.environ.get("JIANPU_RUNTIME_SIZE") or os.environ.get("MANMANTAN_RUNTIME_SIZE") or 0) or None,
+            "name": default_name,
+        }
+
+    for name in ("runtime_manifest.json",):
+        path = resource_root() / name
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        spec = (data.get("archives") or {}).get(platform_key())
+        if not spec:
+            continue
+        urls = [u for u in spec.get("urls", []) if u]
+        if not urls:
+            fallback = spec.get("base_url")
+            suffix = "runtime_win.zip" if platform_key() == "windows" else "runtime-macos.tar.gz"
+            if not fallback:
+                continue
+            urls = [fallback.rstrip("/") + "/" + suffix]
+        return {
+            "urls": urls,
+            "sha256": (spec.get("sha256") or "").lower() or None,
+            "size": spec.get("size") or None,
+            "name": spec.get("name")
+            or ("runtime_win.zip" if platform_key() == "windows" else "runtime-macos.tar.gz"),
+        }
+    return None
+
+
+class _Cancelled(Exception):
+    pass
+
+
+_ACTIVE_PROCS: list[subprocess.Popen] = []
+
+
+def spawn_kwargs() -> dict:
+    """子进程启动参数。
+
+    Windows 打包版是无控制台的 GUI 程序，直接起 python.exe 会弹一个黑窗，
+    所以统一加 CREATE_NO_WINDOW；POSIX 下用独立会话，便于整组终止。
+    """
+    if sys.platform == "win32":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {"start_new_session": True}
+
+
+def _terminate_process(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(proc.pid, 15)
+        else:
+            proc.terminate()
+    except (ProcessLookupError, PermissionError):
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+
+
+def terminate_active_processes() -> None:
+    """窗口关闭时终止仍在跑的子进程，避免后台继续下载。"""
+    for proc in list(_ACTIVE_PROCS):
+        _terminate_process(proc)
+
+
+def _human_size(num: float) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if num < 1024 or unit == "GB":
+            return f"{num:.0f} {unit}" if unit != "GB" else f"{num:.1f} GB"
+        num /= 1024
+    return f"{num:.1f} GB"
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def download_runtime_archive(spec: dict, dest: Path, emit, cancel: threading.Event) -> bool:
+    """带断点续传与多镜像回退地下载运行时归档，回流进度。"""
+    urls = spec.get("urls") or []
+    expect = spec.get("size")
+    part = dest.with_name(dest.name + ".part")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    for url in urls:
+        offset = part.stat().st_size if part.is_file() else 0
+        if expect and offset >= expect:
+            break
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "JianpuAssistant/1.0",
+                "Accept": "*/*",
+            })
+            if offset:
+                req.add_header("Range", f"bytes={offset}-")
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                if offset and resp.status != 206:
+                    offset = 0
+                    part.unlink(missing_ok=True)
+                length = int(resp.headers.get("Content-Length") or 0)
+                total = expect or (length + offset) or None
+                done = offset
+                started = time.time()
+                tick = 0.0
+                with part.open("ab" if offset else "wb") as fh:
+                    while True:
+                        if cancel.is_set():
+                            raise _Cancelled()
+                        block = resp.read(1 << 20)
+                        if not block:
+                            break
+                        fh.write(block)
+                        done += len(block)
+                        now = time.time()
+                        if now - tick >= 0.3:
+                            tick = now
+                            speed = (done - offset) / max(1e-6, now - started)
+                            shown = _human_size(done)
+                            if total:
+                                emit("rt_progress",
+                                     f"正在下载运行环境 {shown} / {_human_size(total)}"
+                                     f" · {_human_size(speed)}/s",
+                                     done / total)
+                            else:
+                                emit("rt_progress",
+                                     f"正在下载运行环境 {shown} · {_human_size(speed)}/s", None)
+            got = part.stat().st_size if part.is_file() else 0
+            if expect and got != expect:
+                emit("log", f"文件不完整（{_human_size(got)} / {_human_size(expect)}），继续尝试其他镜像")
+                continue
+            part.replace(dest)
+            if spec.get("sha256"):
+                emit("rt_progress", "正在校验运行环境…", None)
+                if _sha256(dest) != spec["sha256"]:
+                    dest.unlink(missing_ok=True)
+                    emit("log", f"校验失败：{url}")
+                    continue
+            return True
+        except _Cancelled:
+            raise
+        except Exception as exc:
+            emit("log", f"下载失败（{url}）：{exc}")
+            continue
+    return False
+
+
+def extract_runtime(archive: Path, emit) -> bool:
+    """解包运行时到用户数据目录，保持可执行权限与软链。"""
+    emit("rt_progress", "正在安装运行环境（首次约需 1–2 分钟）…", None)
+    if archive.name.startswith("runtime_win"):
+        dest = user_data_root() / "runtime"
+        dest.mkdir(parents=True, exist_ok=True)
+        try:
+            with zipfile.ZipFile(archive) as bundle:
+                bundle.extractall(dest)
+            return True
+        except Exception as exc:
+            emit("rt_error", f"解压运行环境失败：{exc}")
+            return False
+
+    dest = user_data_root()
+    dest.mkdir(parents=True, exist_ok=True)
+    try:
+        subprocess.run(["tar", "xzf", str(archive), "-C", str(dest)], check=True)
+        return True
+    except Exception as exc:
+        emit("rt_error", f"解压运行环境失败：{exc}")
+        return False
+
+
 def ensure_runtime(emit, cancel: threading.Event) -> bool:
-    """确保运行时 venv 存在且依赖齐全；回流安装进度。"""
+    """确保运行时 venv 存在：已装 → 随包归档 → 按清单下载。"""
     target = runtime_python()  # .../runtime/bin/python
     if target.is_file():
         emit("rt_progress", "运行环境已就绪", 1.0)
         return True
 
-    # 打包版：从 app 内附带的运行时归档解包（无需 uv、无需联网）
     if getattr(sys, "frozen", False):
-        base = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
-        archives = [
-            base / "runtime_win.zip",
-            base / "runtime_win.tar.gz",
-            base / "runtime.tar.gz",
-        ]
-        for archive in archives:
-            if not archive.is_file():
-                continue
-            emit("rt_progress", "正在安装运行环境（首次约需 1–2 分钟）…", None)
-            if archive.name.startswith("runtime_win"):
-                dest = user_data_root() / "runtime"
-            else:
-                dest = user_data_root()
-            dest.mkdir(parents=True, exist_ok=True)
-            try:
-                if archive.suffix.lower() == ".zip":
-                    import zipfile
-
-                    with zipfile.ZipFile(archive) as bundle:
-                        bundle.extractall(dest)
-                else:
-                    subprocess.run(["tar", "xzf", str(archive), "-C", str(dest)], check=True)
-            except Exception as exc:
-                emit("rt_error", f"解压运行环境失败：{exc}")
+        base = resource_root()
+        # ① 完整版安装包：运行时随 app 附带
+        for name in ("runtime_win.zip", "runtime_win.tar.gz", "runtime.tar.gz"):
+            bundled = base / name
+            if bundled.is_file():
+                if not extract_runtime(bundled, emit):
+                    return False
+                if target.is_file():
+                    emit("rt_progress", "运行环境安装完成", 1.0)
+                    return True
+                emit("rt_error", "运行环境解压后仍不完整，请重新安装")
                 return False
-            if target.is_file():
-                emit("rt_progress", "运行环境安装完成", 1.0)
-                return True
-        emit("rt_error", "安装包缺少运行环境组件")
-        return False
+
+        # ② 瘦身版安装包：首次启动从镜像下载
+        spec = runtime_spec()
+        if not spec:
+            emit("rt_error", "安装包缺少运行环境组件，请重新下载完整安装包")
+            return False
+
+        data_root = user_data_root()
+        data_root.mkdir(parents=True, exist_ok=True)
+        free = shutil.disk_usage(data_root).free
+        needed = int(spec.get("size") or 0) * 2
+        if needed and free < needed:
+            emit("rt_error",
+                 f"磁盘空间不足：安装运行环境还需要约 {_human_size(needed)}，"
+                 f"当前可用 {_human_size(free)}")
+            return False
+
+        stage = user_data_root() / "downloads" / spec["name"]
+        if not stage.is_file():
+            emit("rt_progress", "正在连接下载服务器…", None)
+            try:
+                ok = download_runtime_archive(spec, stage, emit, cancel)
+            except _Cancelled:
+                emit("rt_progress", "已取消下载", None)
+                return False
+            if not ok:
+                emit("rt_error", "运行环境下载失败，请检查网络后重试")
+                return False
+        if not extract_runtime(stage, emit):
+            return False
+        if not target.is_file():
+            emit("rt_error", "运行环境安装不完整，请重试")
+            return False
+        stage.unlink(missing_ok=True)
+        emit("rt_progress", "运行环境安装完成", 1.0)
+        return True
 
     uv = shutil.which("uv") or str(Path.home() / ".local/bin/uv")
     if shutil.which("uv") is None and not Path(uv).is_file():
@@ -98,7 +329,7 @@ def ensure_runtime(emit, cancel: threading.Event) -> bool:
     if not (runtime_dir / "pyvenv.cfg").is_file():
         emit("rt_progress", "正在创建运行环境…", None)
         result = subprocess.run([uv, "venv", str(runtime_dir)],
-                                capture_output=True, text=True)
+                                capture_output=True, text=True, **spawn_kwargs())
         if result.returncode != 0:
             emit("rt_error", result.stderr[-400:])
             return False
@@ -118,8 +349,8 @@ def ensure_runtime(emit, cancel: threading.Event) -> bool:
 
 def base_env() -> dict[str, str]:
     env = os.environ.copy()
-    env["PYTHONPATH"] = str(SRC) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-    env["MANMANTAN_DATA_DIR"] = str(user_data_root())
+    env["PYTHONPATH"] = str(src_root()) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    env["JIANPU_DATA_DIR"] = str(user_data_root())
     env.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
     env.setdefault("PYTHONIOENCODING", "utf-8")
     if sys.platform == "win32":
@@ -129,14 +360,49 @@ def base_env() -> dict[str, str]:
 
 
 def user_data_root() -> Path:
-    """漫漫弹用户数据目录（与底层 application_paths 保持一致，避免打包版导入链）。"""
+    """简谱助手用户数据目录（与底层 paths.py 保持一致）。"""
+    override = os.environ.get("JIANPU_DATA_DIR") or os.environ.get("MANMANTAN_DATA_DIR")
+    if override:
+        return Path(override).expanduser()
     if sys.platform == "darwin":
-        return Path.home() / "Library" / "Application Support" / "ManManTan"
-    if sys.platform == "win32":
+        root = Path.home() / "Library" / "Application Support" / "JianpuAssistant"
+    elif sys.platform == "win32":
         local = os.environ.get("LOCALAPPDATA")
-        root = Path(local) if local else Path.home() / "AppData" / "Local"
-        return root / "ManManTan"
-    return Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "manmantan"
+        base = Path(local) if local else Path.home() / "AppData" / "Local"
+        root = base / "JianpuAssistant"
+    else:
+        base = os.environ.get("XDG_DATA_HOME")
+        root = (Path(base).expanduser() if base else Path.home() / ".local" / "share") / "jianpu"
+
+    # 老版本目录改名，避免已装模型的用户重新下载 3 GB
+    legacy = root.with_name("ManManTan")
+    if not os.path.lexists(root) and os.path.lexists(legacy):
+        try:
+            legacy.rename(root)
+        except OSError:
+            pass
+    return root
+
+
+def settings_file() -> Path:
+    return user_data_root() / "settings.json"
+
+
+def load_settings() -> dict:
+    try:
+        data = json.loads(settings_file().read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def save_settings(data: dict) -> None:
+    try:
+        settings_file().parent.mkdir(parents=True, exist_ok=True)
+        settings_file().write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                                   encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def runtime_python() -> Path:
@@ -148,7 +414,7 @@ def runtime_python() -> Path:
     if getattr(sys, "frozen", False):
         candidates = [user_data_root() / "runtime" / exe_name]
     else:
-        candidates = [ROOT / ".venv" / exe_name]
+        candidates = [ROOT / ".venv" / exe_name, user_data_root() / "runtime" / exe_name]
     for candidate in candidates:
         if candidate.is_file():
             return candidate
@@ -166,8 +432,9 @@ def stream_command(cmd: list[str], env: dict[str, str], emit, cancel: threading.
     emit("log", "$ " + " ".join(str(c) for c in cmd))
     proc = subprocess.Popen(
         [str(c) for c in cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, env=env, bufsize=1, start_new_session=True,
+        text=True, env=env, bufsize=1, **spawn_kwargs(),
     )
+    _ACTIVE_PROCS.append(proc)
     assert proc.stdout is not None
     for line in proc.stdout:
         if cancel.is_set():
@@ -186,12 +453,16 @@ def stream_command(cmd: list[str], env: dict[str, str], emit, cancel: threading.
         line = line.rstrip()
         if line:
             emit("log", line)
-    return proc.wait()
+    try:
+        return proc.wait()
+    finally:
+        if proc in _ACTIVE_PROCS:
+            _ACTIVE_PROCS.remove(proc)
 
 
 def model_status(env: dict[str, str]) -> dict[str, bool]:
-    result = subprocess.run([python_exe(), "-m", "manmantan.models", "status"], env=env,
-                            capture_output=True, text=True, timeout=180)
+    result = subprocess.run([python_exe(), "-m", "jianpu.models", "status"], env=env,
+                            capture_output=True, text=True, timeout=180, **spawn_kwargs())
     if result.returncode != 0:
         raise RuntimeError(result.stderr[-500:])
     return json.loads(result.stdout.strip().splitlines()[-1])
@@ -200,10 +471,11 @@ def model_status(env: dict[str, str]) -> dict[str, bool]:
 def download_models(keys: list[str], env: dict[str, str], emit, cancel: threading.Event) -> bool:
     """逐个下载模型，解析进度回调并回流。"""
     proc = subprocess.Popen(
-        [python_exe(), "-m", "manmantan.models", "download", *keys],
+        [python_exe(), "-m", "jianpu.models", "download", *keys],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-        env=env, bufsize=1, start_new_session=True,
+        env=env, bufsize=1, **spawn_kwargs(),
     )
+    _ACTIVE_PROCS.append(proc)
     assert proc.stdout is not None
     for line in proc.stdout:
         if cancel.is_set():
@@ -221,21 +493,29 @@ def download_models(keys: list[str], env: dict[str, str], emit, cancel: threadin
             emit("status", "已取消下载")
             return False
         line = line.rstrip()
+        if any(noise in line for noise in (
+                "FSPMakeRefWithOptions", ".gitignore.lock", "safe-delete",
+                "SAFE_DELETE", "leaked semaphore", "resource_tracker")):
+            continue
         if line.startswith("PROGRESS"):
             try:
                 data = json.loads(line[len("PROGRESS"):])
-                emit("progress", data.get("stage", ""), data.get("ratio"))
+                emit("dl_progress", data.get("stage", ""), data.get("ratio"))
             except Exception:
                 emit("log", line)
         else:
             emit("log", line)
-    return proc.wait() == 0
+    try:
+        return proc.wait() == 0
+    finally:
+        if proc in _ACTIVE_PROCS:
+            _ACTIVE_PROCS.remove(proc)
 
 
 def transcribe(audio: Path, bpm: float | None, meter: str, output: Path,
                analysis_dir: Path, env: dict[str, str], emit, cancel: threading.Event) -> Path | None:
     # 阶段 1：调用独立分析流程
-    cmd1 = [python_exe(), "-m", "manmantan.pipeline", str(audio), str(analysis_dir)]
+    cmd1 = [python_exe(), "-m", "jianpu.pipeline", str(audio), str(analysis_dir)]
     emit("phase", "阶段 1 / 2")
     emit("status", "正在分析音频与转谱（首次加载模型约需数分钟）…")
     rc = stream_command(cmd1, env, emit, cancel)
@@ -253,7 +533,7 @@ def transcribe(audio: Path, bpm: float | None, meter: str, output: Path,
     # 阶段 2：导出 MusicXML
     emit("phase", "阶段 2 / 2")
     emit("status", "正在导出 MusicXML…")
-    cmd2 = [python_exe(), "-m", "manmantan.musicxml", str(abc),
+    cmd2 = [python_exe(), "-m", "jianpu.musicxml", str(abc),
             "--output", str(output), "--title", audio.stem]
     if bpm is not None:
         cmd2.extend(["--bpm", str(bpm)])
@@ -269,32 +549,253 @@ def transcribe(audio: Path, bpm: float | None, meter: str, output: Path,
     return output
 
 
+def run_selftest(target: Path) -> None:
+    """无界面自检：把运行环境与模型状态写成 JSON，便于验证打包产物。
+
+    设 JIANPU_SELFTEST_PREPARE=1 时会先走一遍真实的下载安装流程。
+    """
+    if os.environ.get("JIANPU_SELFTEST_PREPARE") == "1" and not runtime_python().is_file():
+        def _log(kind: str, *args) -> None:
+            print(f"[{kind}] {args[0] if args else ''}", flush=True)
+        ensure_runtime(_log, threading.Event())
+
+    info = {
+        "frozen": bool(getattr(sys, "frozen", False)),
+        "platform": platform_key(),
+        "data_root": str(user_data_root()),
+        "src_root": str(src_root()),
+        "src_root": str(src_root()),
+        "runtime_installed": runtime_python().is_file(),
+        "manifest": runtime_spec(),
+    }
+    if info["runtime_installed"]:
+        env = base_env()
+        try:
+            proc = subprocess.run(
+                [python_exe(), "-c",
+                 "import sys, torch, transformers;"
+                 "print(sys.version.split()[0], 'torch', torch.__version__,"
+                 "'transformers', transformers.__version__)"],
+                capture_output=True, text=True, timeout=180, env=env,
+                **spawn_kwargs())
+            info["runtime_versions"] = (proc.stdout or proc.stderr).strip()[-300:]
+        except Exception as exc:
+            info["runtime_versions"] = f"error: {exc}"
+        try:
+            info["models"] = model_status(env)
+        except Exception as exc:
+            info["models"] = f"error: {exc}"
+    target.write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
 def main() -> None:
-    from PySide6.QtCore import Qt, QTimer, Signal, QObject
+    if "--selftest" in sys.argv:
+        idx = sys.argv.index("--selftest")
+        out = Path(sys.argv[idx + 1]) if len(sys.argv) > idx + 1 else Path("/tmp/jianpu-selftest.json")
+        run_selftest(out)
+        return
+
+    from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QTimer, Signal
+    from PySide6.QtGui import (QBrush, QColor, QFont, QLinearGradient, QPainter,
+                               QPainterPath, QPen)
     from PySide6.QtWidgets import (
-        QApplication, QComboBox, QFileDialog, QHBoxLayout, QLabel,
-        QLineEdit, QMessageBox, QProgressBar, QPushButton,
-        QTextEdit, QVBoxLayout, QWidget, QStackedWidget, QFrame,
+        QApplication, QComboBox, QFileDialog, QFrame, QGraphicsOpacityEffect,
+        QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton,
+        QSizePolicy, QStackedWidget, QTextEdit, QVBoxLayout, QWidget,
     )
+
+    STEPS = ("运行环境", "转谱模型", "选择音频", "导出 MusicXML")
 
     class Signals(QObject):
         message = Signal(str, str, object)
 
+    class Hero(QWidget):
+        """首屏封面：深绿渐变 + 声波 + 简谱数字。"""
+
+        def __init__(self, parent=None) -> None:
+            super().__init__(parent)
+            self.setMinimumHeight(146)
+            self.setMaximumHeight(146)
+
+            lay = QVBoxLayout(self)
+            lay.setContentsMargins(28, 22, 28, 22)
+            lay.setSpacing(4)
+            lay.addStretch(1)
+            name = QLabel(BRAND)
+            name.setStyleSheet("background: transparent; color: #FFFFFF;"
+                               "font-size: 28px; font-weight: bold; letter-spacing: 1px;")
+            lay.addWidget(name)
+            tag = QLabel("把一段音频，变成可编辑的 MusicXML 曲谱")
+            tag.setStyleSheet("background: transparent; color: rgba(255,255,255,0.74); font-size: 13px;")
+            lay.addWidget(tag)
+            lay.addStretch(1)
+
+        def paintEvent(self, event) -> None:
+            p = QPainter(self)
+            p.setRenderHint(QPainter.Antialiasing)
+            rect = QRectF(self.rect()).adjusted(0, 0, -1, -1)
+            path = QPainterPath()
+            path.addRoundedRect(rect, 16, 16)
+            p.setClipPath(path)
+
+            grad = QLinearGradient(0, 0, self.width(), self.height())
+            grad.setColorAt(0.0, QColor("#2A5145"))
+            grad.setColorAt(0.52, QColor("#3C6E5E"))
+            grad.setColorAt(1.0, QColor("#1C3931"))
+            p.fillPath(path, QBrush(grad))
+
+            # 右侧声波
+            import math
+
+            bars, width, gap = 30, 5.0, 9.0
+            x0 = self.width() - bars * (width + gap) - 4
+            base = self.height() - 20.0
+            for i in range(bars):
+                h = 12 + abs(math.sin(i * 0.52)) * 70 + (14 if i % 4 == 0 else 0)
+                alpha = 20 + int(26 * abs(math.sin(i * 0.37)))
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(255, 255, 255, alpha))
+                p.drawRoundedRect(QRectF(x0 + i * (width + gap), base - h, width, h), 2.4, 2.4)
+
+            # 右上角简谱数字水印
+            font = QFont("PingFang SC")
+            font.setPointSize(78)
+            font.setBold(True)
+            p.setFont(font)
+            p.setPen(QColor(255, 255, 255, 17))
+            p.drawText(QRectF(self.width() - 330, -26, 310, 120),
+                       int(Qt.AlignRight | Qt.AlignVCenter), "1 2 3 5 6")
+
+    class StepBar(QWidget):
+        """四步进度条：已完成打勾，当前步高亮。"""
+
+        def __init__(self, steps, parent=None) -> None:
+            super().__init__(parent)
+            self.steps = list(steps)
+            self.current = 0
+            self.setFixedHeight(58)
+
+        def set_current(self, index: int) -> None:
+            index = max(0, min(len(self.steps) - 1, index))
+            self.current = index
+            self.update()
+
+        def paintEvent(self, event) -> None:
+            p = QPainter(self)
+            p.setRenderHint(QPainter.Antialiasing)
+            n = len(self.steps)
+            margin = 80.0
+            usable = self.width() - margin * 2
+            step = usable / (n - 1) if n > 1 else 0.0
+            xs = [margin + i * step for i in range(n)]
+            y = 19.0
+
+            for i in range(n - 1):
+                done = i < self.current
+                p.setPen(QPen(QColor(ACCENT) if done else QColor("#DCD9CE"), 2))
+                p.drawLine(int(xs[i] + 13), int(y), int(xs[i + 1] - 13), int(y))
+
+            for i in range(n):
+                if i < self.current:
+                    fill, mark, color = QColor(ACCENT), "✓", QColor("#FFFFFF")
+                elif i == self.current:
+                    fill, mark, color = QColor(ACCENT), str(i + 1), QColor("#FFFFFF")
+                else:
+                    fill, mark, color = QColor("#E8E6DE"), str(i + 1), QColor(MUTED)
+                p.setPen(Qt.NoPen)
+                p.setBrush(fill)
+                p.drawEllipse(QPointF(xs[i], y), 12.5, 12.5)
+
+                font = QFont("PingFang SC")
+                font.setPointSize(10)
+                font.setBold(True)
+                p.setFont(font)
+                p.setPen(color)
+                p.drawText(QRectF(xs[i] - 13, y - 13, 26, 26), int(Qt.AlignCenter), mark)
+
+                font.setPointSize(11)
+                font.setBold(i == self.current)
+                p.setFont(font)
+                p.setPen(QColor(TEXT) if i <= self.current else QColor(MUTED))
+                p.drawText(QRectF(xs[i] - 80, y + 16, 160, 20),
+                           int(Qt.AlignCenter), self.steps[i])
+
+    class DropArea(QFrame):
+        """可点击、可拖拽的音频投放区。"""
+
+        dropped = Signal(str)
+        clicked = Signal()
+
+        def __init__(self, parent=None) -> None:
+            super().__init__(parent)
+            self.setObjectName("drop")
+            self.setAcceptDrops(True)
+            self.setMinimumHeight(112)
+            self.setCursor(Qt.PointingHandCursor)
+            lay = QVBoxLayout(self)
+            lay.setAlignment(Qt.AlignCenter)
+            lay.setSpacing(4)
+            self.icon = QLabel("♫")
+            self.icon.setStyleSheet(f"color: {ACCENT}; font-size: 26px; background: transparent;")
+            self.icon.setAlignment(Qt.AlignCenter)
+            self.text = QLabel("把音频拖到这里，或点击选择文件")
+            self.text.setStyleSheet("background: transparent; font-weight: bold;")
+            self.text.setAlignment(Qt.AlignCenter)
+            self.hint = QLabel("支持 MP3 / WAV / M4A / FLAC")
+            self.hint.setStyleSheet(f"color: {MUTED}; font-size: 12px; background: transparent;")
+            self.hint.setAlignment(Qt.AlignCenter)
+            for w in (self.icon, self.text, self.hint):
+                lay.addWidget(w)
+
+        def _audio_of(self, event):
+            if not event.mimeData().hasUrls():
+                return None
+            for url in event.mimeData().urls():
+                path = Path(url.toLocalFile())
+                if path.is_file() and path.suffix.lower() in {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg"}:
+                    return str(path)
+            return None
+
+        def dragEnterEvent(self, event) -> None:
+            if self._audio_of(event):
+                self.setProperty("drag", True)
+                self.setStyleSheet("QFrame#drop { border: 2px dashed %s; background: #F1F5F2; }" % ACCENT)
+                event.acceptProposedAction()
+
+        def dragLeaveEvent(self, event) -> None:
+            self.setStyleSheet("")
+
+        def dropEvent(self, event) -> None:
+            path = self._audio_of(event)
+            self.setStyleSheet("")
+            if path:
+                self.dropped.emit(path)
+                event.acceptProposedAction()
+
+        def mousePressEvent(self, event) -> None:
+            if event.button() == Qt.LeftButton:
+                self.clicked.emit()
+
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName(BRAND)
+    app.aboutToQuit.connect(terminate_active_processes)
 
     window = QWidget()
     window.setWindowTitle(BRAND)
-    window.resize(820, 660)
-    window.setMinimumSize(720, 580)
+    window.resize(900, 748)
+    window.setMinimumSize(820, 660)
     window.setStyleSheet(f"""
         QWidget {{ background: {BG}; color: {TEXT};
                   font-family: 'PingFang SC', 'Microsoft YaHei', sans-serif; font-size: 13px; }}
+        QLabel {{ background: transparent; }}
         QFrame#card {{ background: {CARD}; border: 1px solid {LINE}; border-radius: 10px; }}
-        QLabel#h1 {{ font-size: 22px; font-weight: bold; }}
-        QLabel#h2 {{ font-size: 16px; font-weight: bold; }}
+        QFrame#drop {{ background: #FCFBF7; border: 2px dashed #D9D6C8; border-radius: 12px; }}
+        QFrame#drop:hover {{ border-color: {ACCENT}; background: #F6F9F7; }}
+        QLabel#h2 {{ font-size: 17px; font-weight: bold; }}
         QLabel#sub {{ color: {MUTED}; }}
         QLabel#status {{ color: {ACCENT}; }}
+        QLabel#path {{ background: #F4F2EA; border-radius: 6px; padding: 8px 10px;
+                       font-family: 'Menlo', 'Consolas', monospace; font-size: 11.5px; }}
         QLineEdit, QComboBox {{ background: #FCFBF7; border: 1px solid {LINE};
                                border-radius: 6px; padding: 7px 9px; }}
         QPushButton {{ background: #EAE7DE; border: none; border-radius: 6px; padding: 8px 16px; }}
@@ -302,80 +803,476 @@ def main() -> None:
         QPushButton:disabled {{ background: #EFEDE6; color: #B0AEA6; }}
         QPushButton#primary {{ background: {ACCENT}; color: white; font-weight: bold; padding: 10px 22px; }}
         QPushButton#primary:hover {{ background: {ACCENT_DARK}; }}
-        QTextEdit {{ background: #FCFBF7; border: 1px solid {LINE};
-                     border-radius: 6px; font-family: 'Menlo', 'Consolas', monospace; font-size: 11px; }}
+        QPushButton#primary:disabled {{ background: #C3D2CB; color: #F0F4F2; }}
+        QPushButton#small {{ padding: 5px 12px; font-size: 12px; background: #E4EFE9; color: {ACCENT_DARK}; }}
+        QPushButton#small:hover {{ background: #D6E6DE; }}
+        QPushButton#small:disabled {{ background: #F0EFE9; color: #B9B7AE; }}
+        QTextEdit {{ background: #FBFAF5; border: 1px solid {LINE}; border-radius: 6px;
+                     font-family: 'Menlo', 'Consolas', monospace; font-size: 10.5px; color: {MUTED}; }}
         QProgressBar {{ border: none; background: #E8E6DE; border-radius: 5px; height: 9px; }}
         QProgressBar::chunk {{ background: {ACCENT}; border-radius: 5px; }}
     """)
 
     outer = QVBoxLayout(window)
-    outer.setContentsMargins(26, 22, 26, 24)
-    outer.setSpacing(6)
+    outer.setContentsMargins(24, 20, 24, 18)
+    outer.setSpacing(12)
 
-    title = QLabel(BRAND)
-    title.setObjectName("h1")
-    outer.addWidget(title)
-    sub = QLabel("音频转谱工作台 · 提取主旋律并导出 MusicXML")
-    sub.setObjectName("sub")
-    outer.addWidget(sub)
-    outer.addSpacing(10)
+    outer.addWidget(Hero())
+    stepbar = StepBar(STEPS)
+    outer.addWidget(stepbar)
 
     stack = QStackedWidget()
-    outer.addWidget(stack, 1)
+    stack.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+    outer.addWidget(stack, 0)
 
     sig = Signals()
     q: queue.Queue[tuple] = queue.Queue()
     cancel = threading.Event()
     env = base_env()
-    log_target = {"widget": None}  # 当前日志流向的文本框
+    _saved = load_settings().get("threads")
+    if isinstance(_saved, int) and _saved > 0:
+        env["JIANPU_THREADS"] = str(_saved)
 
     def emit(kind: str, *args) -> None:
         q.put((kind, *args))
 
+    def show_progress(bar, label, stage, ratio) -> None:
+        if ratio is None:
+            bar.setRange(0, 0)
+        else:
+            bar.setRange(0, 100)
+            bar.setValue(int(max(0.0, min(1.0, float(ratio))) * 100))
+        label.setStyleSheet(f"color: {ACCENT};")
+        text = str(stage)
+        if ratio is not None and text:
+            pct = max(0.0, min(1.0, float(ratio))) * 100
+            text = f"{text} · {('<1' if 0 < pct < 1 else int(pct))}%"
+        label.setText(text)
+
+    def goto(index: int) -> None:
+        stepbar.set_current(index)
+        stack.setCurrentIndex(index)
+
+    # ---------- 第 1 步：运行环境 ----------
+    rt_page = QWidget()
+    rl = QVBoxLayout(rt_page)
+    rl.setContentsMargins(0, 4, 0, 0)
+    rl.setSpacing(10)
+
+    rt_title = QLabel("第 1 步 · 准备运行环境")
+    rt_title.setObjectName("h2")
+    rl.addWidget(rt_title)
+    rt_desc = QLabel("转谱引擎运行在独立的 Python 环境中（含 PyTorch）。"
+                     "只需安装一次，之后可离线使用。")
+    rt_desc.setObjectName("sub")
+    rt_desc.setWordWrap(True)
+    rl.addWidget(rt_desc)
+
+    rt_card = QFrame()
+    rt_card.setObjectName("card")
+    rt_cl = QVBoxLayout(rt_card)
+    rt_cl.setContentsMargins(18, 16, 18, 16)
+    rt_cl.setSpacing(7)
+    rt_size = QLabel("下载体积 · 正在读取…")
+    rt_size.setStyleSheet("font-weight: bold;")
+    rt_cl.addWidget(rt_size)
+    rt_loc = QLabel(f"安装位置 · {user_data_root() / 'runtime'}")
+    rt_loc.setObjectName("sub")
+    rt_loc.setWordWrap(True)
+    rt_cl.addWidget(rt_loc)
+    rt_cl.addWidget(QLabel("安装后约占用 1.0 GB 磁盘空间。"))
+    rl.addWidget(rt_card)
+
+    rt_bar = QProgressBar()
+    rt_bar.setTextVisible(False)
+    rt_bar.setRange(0, 100)
+    rt_bar.setValue(0)
+    rl.addWidget(rt_bar)
+    rt_state = QLabel("检查中…")
+    rt_state.setObjectName("status")
+    rl.addWidget(rt_state)
+
+    rt_row = QHBoxLayout()
+    btn_rt = QPushButton("下载并安装运行环境")
+    btn_rt.setObjectName("primary")
+    btn_rt_next = QPushButton("已完成，下一步")
+    btn_rt_next.setEnabled(False)
+    rt_row.addWidget(btn_rt)
+    rt_row.addWidget(btn_rt_next)
+    rt_row.addStretch(1)
+    rl.addLayout(rt_row)
+    rl.addStretch(1)
+
+    # ---------- 第 2 步：模型 ----------
+    md_page = QWidget()
+    mdl = QVBoxLayout(md_page)
+    mdl.setContentsMargins(0, 4, 0, 0)
+    mdl.setSpacing(10)
+
+    md_title = QLabel("第 2 步 · 下载转谱模型")
+    md_title.setObjectName("h2")
+    mdl.addWidget(md_title)
+    md_desc = QLabel("两个模型配合工作：一个识别音符与调性，一个识别拍点与小节。")
+    md_desc.setObjectName("sub")
+    md_desc.setWordWrap(True)
+    mdl.addWidget(md_desc)
+
+    md_card = QFrame()
+    md_card.setObjectName("card")
+    md_cl = QVBoxLayout(md_card)
+    md_cl.setContentsMargins(18, 16, 18, 16)
+    md_cl.setSpacing(10)
+    model_marks = {}
+    model_btns = {}
+    model_ready = {key: False for key in MODEL_KEYS}
+    for key in MODEL_KEYS:
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        name = QLabel(MODEL_LABELS[key])
+        name.setStyleSheet("font-weight: bold;")
+        name.setMinimumWidth(88)
+        row.addWidget(name)
+        hint = QLabel(MODEL_HINTS[key])
+        hint.setObjectName("sub")
+        row.addWidget(hint)
+        row.addStretch(1)
+        mark = QLabel("待下载")
+        mark.setStyleSheet(f"color: {MUTED};")
+        mark.setMinimumWidth(66)
+        mark.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        model_marks[key] = mark
+        row.addWidget(mark)
+        btn = QPushButton("下载")
+        btn.setObjectName("small")
+        btn.setMinimumWidth(84)
+        model_btns[key] = btn
+        row.addWidget(btn)
+        md_cl.addLayout(row)
+    mdl.addWidget(md_card)
+
+    md_bar = QProgressBar()
+    md_bar.setTextVisible(False)
+    md_bar.setRange(0, 100)
+    md_bar.setValue(0)
+    mdl.addWidget(md_bar)
+    md_state = QLabel("检查中…")
+    md_state.setObjectName("status")
+    mdl.addWidget(md_state)
+
+    md_row = QHBoxLayout()
+    btn_md = QPushButton("下载全部模型")
+    btn_md.setObjectName("primary")
+    btn_md_cancel = QPushButton("取消下载")
+    btn_md_cancel.setEnabled(False)
+    btn_md_next = QPushButton("已就绪，下一步")
+    btn_md_next.setEnabled(False)
+    md_row.addWidget(btn_md)
+    md_row.addWidget(btn_md_cancel)
+    md_row.addWidget(btn_md_next)
+    md_row.addStretch(1)
+    mdl.addLayout(md_row)
+    mdl.addStretch(1)
+
+    # ---------- 第 3 步：选择音频 ----------
+    au_page = QWidget()
+    al = QVBoxLayout(au_page)
+    al.setContentsMargins(0, 4, 0, 0)
+    al.setSpacing(10)
+
+    au_title = QLabel("第 3 步 · 选择音频")
+    au_title.setObjectName("h2")
+    al.addWidget(au_title)
+    au_desc = QLabel("建议使用旋律清晰的单声部或多声部混音，时长 30 秒以上效果更稳定。")
+    au_desc.setObjectName("sub")
+    au_desc.setWordWrap(True)
+    al.addWidget(au_desc)
+
+    drop = DropArea()
+    al.addWidget(drop)
+
+    audio_edit = QLineEdit()
+    audio_edit.setPlaceholderText("尚未选择文件")
+    al.addWidget(audio_edit)
+
+    meta_card = QFrame()
+    meta_card.setObjectName("card")
+    mc = QHBoxLayout(meta_card)
+    mc.setContentsMargins(18, 14, 18, 14)
+    mc.setSpacing(10)
+    mc.addWidget(QLabel("BPM"))
+    bpm_edit = QLineEdit("120")
+    bpm_edit.setMaximumWidth(72)
+    mc.addWidget(bpm_edit)
+    mc.addSpacing(14)
+    mc.addWidget(QLabel("拍号"))
+    meter_combo = QComboBox()
+    meter_combo.addItems(["2/4", "3/4", "4/4", "6/8"])
+    meter_combo.setMaximumWidth(90)
+    mc.addWidget(meter_combo)
+    mc.addSpacing(14)
+    mc.addWidget(QLabel("输出目录"))
+    out_edit = QLineEdit()
+    out_edit.setPlaceholderText("默认与音频同目录")
+    mc.addWidget(out_edit, 1)
+    btn_out = QPushButton("…")
+    btn_out.setMaximumWidth(40)
+    mc.addWidget(btn_out)
+    al.addWidget(meta_card)
+
+    perf_card = QFrame()
+    perf_card.setObjectName("card")
+    pc = QHBoxLayout(perf_card)
+    pc.setContentsMargins(18, 14, 18, 14)
+    pc.setSpacing(10)
+    pc.addWidget(QLabel("解析线程"))
+    thread_combo = QComboBox()
+    for label, value in (("自动（推荐）", 0), ("1 线程", 1), ("2 线程", 2),
+                         ("4 线程", 4), ("6 线程", 6), ("8 线程", 8)):
+        thread_combo.addItem(label, value)
+    thread_combo.setMaximumWidth(140)
+    pc.addWidget(thread_combo)
+    thread_hint = QLabel("自动＝按物理核数；线程超过物理核反而更慢，下次转谱生效")
+    thread_hint.setObjectName("sub")
+    pc.addWidget(thread_hint, 1)
+    al.addWidget(perf_card)
+
+    _idx = thread_combo.findData(int(load_settings().get("threads") or 0))
+    if _idx >= 0:
+        thread_combo.setCurrentIndex(_idx)
+
+    def on_threads_changed() -> None:
+        value = int(thread_combo.currentData() or 0)
+        data = load_settings()
+        data["threads"] = value
+        save_settings(data)
+        if value > 0:
+            env["JIANPU_THREADS"] = str(value)
+        else:
+            env.pop("JIANPU_THREADS", None)
+        logbox.append(f"解析线程已设为：{thread_combo.currentText()}")
+
+    thread_combo.currentIndexChanged.connect(on_threads_changed)
+
+    btn_start = QPushButton("开始转谱")
+    btn_start.setObjectName("primary")
+    start_row = QHBoxLayout()
+    start_row.addWidget(btn_start)
+    start_row.addStretch(1)
+    al.addLayout(start_row)
+    al.addStretch(1)
+
+    # ---------- 第 4 步：导出 ----------
+    ex_page = QWidget()
+    el = QVBoxLayout(ex_page)
+    el.setContentsMargins(0, 4, 0, 0)
+    el.setSpacing(10)
+
+    ex_title = QLabel("第 4 步 · 导出 MusicXML")
+    ex_title.setObjectName("h2")
+    el.addWidget(ex_title)
+    ex_phase = QLabel("准备中")
+    ex_phase.setStyleSheet(f"color: {MUTED};")
+    el.addWidget(ex_phase)
+    ex_status = QLabel("正在准备…")
+    ex_status.setObjectName("status")
+    ex_status.setWordWrap(True)
+    el.addWidget(ex_status)
+    ex_bar = QProgressBar()
+    ex_bar.setTextVisible(False)
+    ex_bar.setRange(0, 0)
+    ex_bar.hide()
+    el.addWidget(ex_bar)
+
+    ex_card = QFrame()
+    ex_card.setObjectName("card")
+    ex_cl = QVBoxLayout(ex_card)
+    ex_cl.setContentsMargins(18, 16, 18, 16)
+    ex_cl.setSpacing(8)
+    ex_hint = QLabel("生成的曲谱可以直接导入 MuseScore、Sibelius、Finale 等软件继续编辑。")
+    ex_hint.setObjectName("sub")
+    ex_hint.setWordWrap(True)
+    ex_cl.addWidget(ex_hint)
+    ex_path = QLabel("—")
+    ex_path.setObjectName("path")
+    ex_path.setWordWrap(True)
+    ex_path.hide()
+    ex_cl.addWidget(ex_path)
+    el.addWidget(ex_card)
+
+    ex_row = QHBoxLayout()
+    btn_cancel = QPushButton("取消")
+    btn_cancel.setEnabled(False)
+    btn_open = QPushButton("打开所在文件夹")
+    btn_open.setEnabled(False)
+    btn_again = QPushButton("再转一首")
+    btn_again.setEnabled(False)
+    ex_row.addWidget(btn_cancel)
+    ex_row.addWidget(btn_open)
+    ex_row.addWidget(btn_again)
+    ex_row.addStretch(1)
+    el.addLayout(ex_row)
+    el.addStretch(1)
+
+    stack.addWidget(rt_page)
+    stack.addWidget(md_page)
+    stack.addWidget(au_page)
+    stack.addWidget(ex_page)
+
+    logbox = QTextEdit()
+    logbox.setReadOnly(True)
+    logbox.setMinimumHeight(64)
+    logbox.setMaximumHeight(140)
+    logbox.setPlaceholderText("运行日志")
+    outer.addWidget(logbox, 1)
+
+    last_output: list[Path] = []
+    busy = {"rt": False, "md": False, "tx": False}
+
+    def set_rt_busy(value: bool) -> None:
+        busy["rt"] = value
+        btn_rt.setEnabled(not value)
+        btn_rt_next.setEnabled(not value)
+        if value:
+            rt_bar.setRange(0, 0)
+        else:
+            rt_bar.setRange(0, 100)
+
+    def set_md_busy(value: bool) -> None:
+        busy["md"] = value
+        for btn in model_btns.values():
+            btn.setEnabled(not value)
+        all_ready = all(model_ready.values())
+        btn_md.setEnabled(not value and not all_ready)
+        btn_md_cancel.setEnabled(value)
+        btn_md_next.setEnabled(not value and all_ready)
+        if value:
+            md_bar.setRange(0, 0)
+        else:
+            md_bar.setRange(0, 100)
+
+    def apply_status(status: dict) -> None:
+        """按真实检测结果更新每一行的状态、按钮与“下一步”可用性。"""
+        for key in MODEL_KEYS:
+            ready = bool(status.get(key))
+            model_ready[key] = ready
+            mark = model_marks[key]
+            btn = model_btns[key]
+            if ready:
+                mark.setText("✓ 已就绪")
+                mark.setStyleSheet(f"color: {ACCENT}; font-weight: bold;")
+                btn.setText("重新下载")
+            else:
+                mark.setText("待下载")
+                mark.setStyleSheet(f"color: {MUTED};")
+                btn.setText("下载")
+            btn.setEnabled(not busy["md"])
+
+        all_ready = all(model_ready.values())
+        btn_md_next.setEnabled(all_ready and not busy["md"])
+        btn_md.setEnabled(not all_ready and not busy["md"])
+        if busy["md"]:
+            return
+        if all_ready:
+            md_bar.setRange(0, 100)
+            md_bar.setValue(100)
+            md_state.setStyleSheet(f"color: {ACCENT};")
+            md_state.setText("两个模型均已就绪，点击下一步继续")
+        else:
+            done = sum(1 for k in MODEL_KEYS if model_ready[k])
+            md_bar.setRange(0, 100)
+            md_bar.setValue(int(100 * done / len(MODEL_KEYS)))
+            md_state.setStyleSheet(f"color: {MUTED};")
+            missing = [MODEL_LABELS[k] for k in MODEL_KEYS if not model_ready[k]]
+            prefix = f"已完成 {done}/{len(MODEL_KEYS)} · " if done else ""
+            md_state.setText(prefix + "尚未下载：" + "、".join(missing))
+
+    def set_tx_busy(value: bool) -> None:
+        busy["tx"] = value
+        btn_cancel.setEnabled(value)
+        if value:
+            ex_bar.setRange(0, 0)
+            ex_bar.show()
+        else:
+            ex_bar.hide()
+
+    # ---------- 队列消息 ----------
     def ui_message(kind: str, a, b) -> None:
         if kind == "log":
-            target = log_target["widget"] or trans_log
-            target.append(str(a))
-        elif kind == "status":
-            trans_status.setText(str(a))
-            model_status_label.setText(str(a))
-        elif kind == "error":
-            trans_status.setText("失败：" + str(a))
-            set_trans_busy(False)
-            QMessageBox.critical(window, "出错了", str(a))
-        elif kind == "phase":
-            trans_phase.setText(str(a))
-        elif kind == "dl_progress":
-            stage, ratio = a, b
-            model_progress.setRange(0, 100)
-            if ratio is not None:
-                model_progress.setValue(int(max(0.0, min(1.0, ratio)) * 100))
-            model_status_label.setText(f"{stage}" + (f" · {int(ratio*100)}%" if ratio is not None else ""))
-        elif kind == "dl_done":
-            set_download_busy(False)
-            QMessageBox.information(window, BRAND, "模型已就绪，可以开始转谱了。")
-            goto_transcribe()
-        elif kind == "dl_error":
-            set_download_busy(False)
-            model_status_label.setText("下载失败，请查看日志后重试")
-            QMessageBox.critical(window, "下载失败", str(a))
+            logbox.append(str(a))
+        elif kind == "nav":
+            goto(int(a))
+        elif kind == "rt_size_text":
+            rt_size.setText(str(a))
+        elif kind == "rt_ready":
+            rt_bar.setRange(0, 100)
+            rt_bar.setValue(100)
+            rt_state.setStyleSheet(f"color: {ACCENT};")
+            rt_state.setText("运行环境已就绪")
+            btn_rt.setText("重新安装运行环境")
+            btn_rt_next.setEnabled(True)
+        elif kind == "md_init":
+            # 启动时的状态探测：只刷新「已就绪/待下载」标记，
+            # 不动 busy，否则会把正在下载的按钮重新点亮
+            if isinstance(b, dict):
+                apply_status(b)
+        elif kind == "md_status":
+            # 下载结束（成功）也要解除忙碌，否则按钮会一直停在禁用态
+            set_md_busy(False)
+            apply_status(b or {})
         elif kind == "rt_progress":
-            stage, ratio = a, b
-            model_progress.setRange(0, 100)
-            if ratio is not None:
-                model_progress.setValue(int(ratio * 100))
-            else:
-                model_progress.setRange(0, 0)
-            model_status_label.setText(str(stage))
+            show_progress(rt_bar, rt_state, a, b)
         elif kind == "rt_error":
-            set_download_busy(False)
-            model_status_label.setText("环境准备失败：" + str(a))
-            QMessageBox.critical(window, BRAND, str(a))
+            set_rt_busy(False)
+            rt_state.setStyleSheet("color: #B4453B;")
+            rt_state.setText("安装失败：" + str(a))
+        elif kind == "rt_done":
+            set_rt_busy(False)
+            rt_bar.setRange(0, 100)
+            rt_bar.setValue(100)
+            rt_state.setText("运行环境已就绪")
+            btn_rt.setText("重新安装运行环境")
+            btn_rt_next.setEnabled(True)
+            goto(1)
+            md_state.setStyleSheet(f"color: {MUTED};")
+            md_state.setText("请选择要下载的模型")
+        elif kind == "dl_progress":
+            show_progress(md_bar, md_state, a, b)
+        elif kind == "dl_done":
+            set_md_busy(False)
+            md_bar.setRange(0, 100)
+            md_bar.setValue(100)
+        elif kind == "dl_error":
+            set_md_busy(False)
+            apply_status(dict(model_ready))
+            md_state.setStyleSheet("color: #B4453B;")
+            md_state.setText("下载失败：" + str(a))
+        elif kind == "dl_stop":
+            set_md_busy(False)
+            apply_status(dict(model_ready))
+            md_state.setStyleSheet(f"color: {MUTED};")
+            md_state.setText("已取消，可重新下载（支持断点续传）")
+        elif kind == "phase":
+            ex_phase.setText(str(a))
+        elif kind == "status":
+            ex_status.setStyleSheet(f"color: {ACCENT};")
+            ex_status.setText(str(a))
+        elif kind == "error":
+            set_tx_busy(False)
+            ex_bar.hide()
+            ex_status.setStyleSheet("color: #B4453B;")
+            ex_status.setText(str(a))
+            btn_again.setEnabled(True)
+            QMessageBox.critical(window, "出错了", str(a))
         elif kind == "done":
-            set_trans_busy(False)
-            trans_open.setEnabled(True)
-            trans_status.setText(f"完成：{a}")
-            QMessageBox.information(window, BRAND, f"MusicXML 已生成：\n{a}")
+            set_tx_busy(False)
+            ex_bar.setRange(0, 100)
+            ex_bar.setValue(100)
+            ex_phase.setText("完成")
+            ex_status.setText("曲谱已生成，可以导入制谱软件继续编辑。")
+            ex_path.setText(str(a))
+            ex_path.show()
+            btn_open.setEnabled(True)
+            btn_again.setEnabled(True)
 
     sig.message.connect(ui_message)
 
@@ -393,183 +1290,93 @@ def main() -> None:
     timer.timeout.connect(poll)
     timer.start(100)
 
-    # ---------- 页面 1：模型下载 ----------
-    model_page = QWidget()
-    ml = QVBoxLayout(model_page)
-    ml.setContentsMargins(0, 0, 0, 0)
-    ml.setSpacing(10)
+    # ---------- 动作 ----------
+    def on_download_runtime() -> None:
+        cancel.clear()
+        logbox.clear()
+        set_rt_busy(True)
+        rt_state.setStyleSheet(f"color: {ACCENT};")
+        rt_state.setText("准备下载…")
 
-    intro = QLabel("首次使用需要准备运行环境与转谱模型")
-    intro.setObjectName("h2")
-    ml.addWidget(intro)
-    ml.addWidget(QLabel("程序会自动准备，只需一次。请保持网络畅通。"))
+        def target() -> None:
+            try:
+                ok = ensure_runtime(emit, cancel)
+            except Exception as exc:  # 兜底，避免线程静默失败
+                emit("rt_error", str(exc), None)
+                return
+            if ok and runtime_python().is_file():
+                emit("rt_done", "", None)
+            elif cancel.is_set():
+                emit("rt_error", "已取消", None)
+            else:
+                emit("rt_error", "运行环境安装未完成，请重试", None)
 
-    model_card = QFrame()
-    model_card.setObjectName("card")
-    mcl = QVBoxLayout(model_card)
-    mcl.setContentsMargins(16, 14, 16, 14)
-    mcl.setSpacing(8)
-    for key in MODEL_KEYS:
-        row = QHBoxLayout()
-        name = QLabel(f"• {MODEL_LABELS[key]}")
-        name.setStyleSheet("font-weight: bold;")
-        row.addWidget(name)
-        row.addWidget(QLabel(MODEL_HINTS[key]))
-        row.addStretch(1)
-        mcl.addLayout(row)
-    ml.addWidget(model_card)
+        threading.Thread(target=target, daemon=True).start()
 
-    model_progress = QProgressBar()
-    model_progress.setRange(0, 0)
-    ml.addWidget(model_progress)
+    def start_download(keys: list[str]) -> None:
+        """下载指定模型；结束后按真实文件状态复核，而不是只信退出码。"""
+        if busy["md"] or not keys:
+            return
+        cancel.clear()
+        logbox.clear()
+        md_bar.setRange(0, 0)
+        md_state.setStyleSheet(f"color: {ACCENT};")
+        md_state.setText("正在连接下载服务器…")
+        set_md_busy(True)
 
-    model_status_label = QLabel("正在检查模型状态…")
-    model_status_label.setObjectName("status")
-    ml.addWidget(model_status_label)
+        def target() -> None:
+            if not runtime_python().is_file():
+                emit("dl_error", "运行环境还没装好，请先完成第 1 步", None)
+                return
+            try:
+                ok = download_models(list(keys), env, emit, cancel)
+            except Exception as exc:
+                emit("dl_error", str(exc), None)
+                return
+            if not ok:
+                if cancel.is_set():
+                    emit("dl_stop", "", None)
+                else:
+                    emit("dl_error", "下载未完成，请重试", None)
+                return
+            try:
+                status = model_status(env)
+            except Exception as exc:
+                emit("dl_error", f"下载完成但状态检测失败：{exc}", None)
+                return
+            emit("md_status", "", status)
 
-    model_log = QTextEdit()
-    model_log.setReadOnly(True)
-    model_log.setMaximumHeight(120)
-    ml.addWidget(model_log)
+        threading.Thread(target=target, daemon=True).start()
 
-    download_row = QHBoxLayout()
-    btn_download = QPushButton("下载模型")
-    btn_download.setObjectName("primary")
-    btn_skip = QPushButton("模型已下载，直接转谱")
-    download_row.addWidget(btn_download)
-    download_row.addWidget(btn_skip)
-    download_row.addStretch(1)
-    ml.addLayout(download_row)
-    ml.addStretch(1)
+    def on_download_models() -> None:
+        missing = [key for key in MODEL_KEYS if not model_ready[key]]
+        start_download(missing or list(MODEL_KEYS))
 
-    # ---------- 页面 2：转谱 ----------
-    trans_page = QWidget()
-    tl = QVBoxLayout(trans_page)
-    tl.setContentsMargins(0, 0, 0, 0)
-    tl.setSpacing(9)
+    def on_download_one(key: str) -> None:
+        start_download([key])
 
-    t_intro = QLabel("选择音频，开始转谱")
-    t_intro.setObjectName("h2")
-    tl.addWidget(t_intro)
-
-    form = QFrame()
-    form.setObjectName("card")
-    fl = QVBoxLayout(form)
-    fl.setContentsMargins(16, 14, 16, 14)
-    fl.setSpacing(8)
-
-    audio_edit = QLineEdit()
-    audio_edit.setPlaceholderText("选择 MP3 / WAV / M4A 音频文件…")
-    bpm_edit = QLineEdit("120")
-    bpm_edit.setMaximumWidth(80)
-    meter_combo = QComboBox()
-    meter_combo.addItems(["2/4", "3/4", "4/4", "6/8"])
-    out_edit = QLineEdit()
-    out_edit.setPlaceholderText("输出目录（默认与音频同目录）")
+    def on_cancel_download() -> None:
+        cancel.set()
+        btn_md_cancel.setEnabled(False)
+        md_state.setText("正在取消…")
 
     def pick_audio() -> None:
         path, _ = QFileDialog.getOpenFileName(
             window, "选择音频", "", "音频文件 (*.mp3 *.wav *.m4a *.aac *.flac);;所有文件 (*.*)")
         if path:
-            audio_edit.setText(path)
-            if not out_edit.text():
-                out_edit.setText(str(Path(path).parent))
+            use_audio(path)
+
+    def use_audio(path: str) -> None:
+        audio_edit.setText(path)
+        drop.text.setText(Path(path).name)
+        drop.hint.setText("已选择，可重新拖入替换")
+        if not out_edit.text():
+            out_edit.setText(str(Path(path).parent))
 
     def pick_out() -> None:
         path = QFileDialog.getExistingDirectory(window, "输出目录")
         if path:
             out_edit.setText(path)
-
-    ar = QHBoxLayout()
-    ar.addWidget(audio_edit, 1)
-    ba = QPushButton("选择…")
-    ba.clicked.connect(pick_audio)
-    ar.addWidget(ba)
-    fl.addLayout(ar)
-
-    pr = QHBoxLayout()
-    pr.addWidget(QLabel("BPM"))
-    pr.addWidget(bpm_edit)
-    pr.addSpacing(18)
-    pr.addWidget(QLabel("拍号"))
-    pr.addWidget(meter_combo)
-    pr.addStretch(1)
-    fl.addLayout(pr)
-
-    orow = QHBoxLayout()
-    orow.addWidget(out_edit, 1)
-    bo = QPushButton("选择…")
-    bo.clicked.connect(pick_out)
-    orow.addWidget(bo)
-    fl.addLayout(orow)
-    tl.addWidget(form)
-
-    trans_phase = QLabel("")
-    trans_phase.setStyleSheet(f"color: {MUTED};")
-    tl.addWidget(trans_phase)
-    trans_status = QLabel("就绪")
-    trans_status.setObjectName("status")
-    tl.addWidget(trans_status)
-
-    trans_progress = QProgressBar()
-    trans_progress.setRange(0, 0)
-    trans_progress.hide()
-    tl.addWidget(trans_progress)
-
-    actions = QHBoxLayout()
-    btn_start = QPushButton("开始转谱")
-    btn_start.setObjectName("primary")
-    btn_cancel = QPushButton("取消")
-    btn_cancel.setEnabled(False)
-    trans_open = QPushButton("打开结果文件夹")
-    trans_open.setEnabled(False)
-    actions.addWidget(btn_start)
-    actions.addWidget(btn_cancel)
-    actions.addWidget(trans_open)
-    actions.addStretch(1)
-    tl.addLayout(actions)
-
-    trans_log = QTextEdit()
-    trans_log.setReadOnly(True)
-    tl.addWidget(trans_log, 1)
-
-    stack.addWidget(model_page)
-    stack.addWidget(trans_page)
-
-    def goto_transcribe() -> None:
-        stack.setCurrentWidget(trans_page)
-
-    def set_download_busy(busy: bool) -> None:
-        btn_download.setEnabled(not busy)
-        btn_skip.setEnabled(not busy)
-        if busy:
-            model_progress.setRange(0, 0)
-
-    def set_trans_busy(busy: bool) -> None:
-        btn_start.setEnabled(not busy)
-        btn_cancel.setEnabled(busy)
-        if busy:
-            trans_progress.show()
-            trans_progress.setRange(0, 0)
-        else:
-            trans_progress.hide()
-
-    def on_download() -> None:
-        cancel.clear()
-        model_log.clear()
-        log_target["widget"] = model_log
-        set_download_busy(True)
-        model_status_label.setText("准备下载…")
-        emit("dl_progress", "准备中", None)
-
-        def target() -> None:
-            ok = download_models(list(MODEL_KEYS), env, emit, cancel)
-            if ok:
-                emit("dl_done", "", None)
-            else:
-                emit("dl_error", "下载未完成，请重试", None)
-
-        threading.Thread(target=target, daemon=True).start()
 
     def on_start() -> None:
         raw = audio_edit.text().strip().strip('"')
@@ -592,11 +1399,16 @@ def main() -> None:
         analysis_dir = audio.parent / f".{audio.stem}-raw-analysis"
 
         cancel.clear()
-        trans_log.clear()
-        log_target["widget"] = trans_log
-        trans_open.setEnabled(False)
-        set_trans_busy(True)
-        trans_status.setText("准备中…")
+        logbox.clear()
+        last_output.clear()
+        btn_open.setEnabled(False)
+        btn_again.setEnabled(False)
+        ex_path.hide()
+        ex_phase.setText("阶段 1 / 2")
+        ex_status.setStyleSheet(f"color: {ACCENT};")
+        ex_status.setText("正在分析音频…")
+        set_tx_busy(True)
+        goto(3)
 
         def target() -> None:
             result = transcribe(audio, bpm, meter, output, analysis_dir, env, emit, cancel)
@@ -604,15 +1416,12 @@ def main() -> None:
                 last_output.append(result)
                 emit("done", str(result), None)
 
-        last_output.clear()
         threading.Thread(target=target, daemon=True).start()
-
-    last_output: list[Path] = []
 
     def on_cancel() -> None:
         cancel.set()
         btn_cancel.setEnabled(False)
-        trans_status.setText("正在取消…")
+        ex_status.setText("正在取消…")
 
     def on_open() -> None:
         if not last_output:
@@ -625,31 +1434,79 @@ def main() -> None:
         else:
             subprocess.run(["xdg-open", str(Path(path).parent)], check=False)
 
-    btn_download.clicked.connect(on_download)
-    btn_skip.clicked.connect(goto_transcribe)
+    btn_rt.clicked.connect(on_download_runtime)
+    btn_rt_next.clicked.connect(lambda: goto(1))
+    btn_md.clicked.connect(on_download_models)
+    btn_md_cancel.clicked.connect(on_cancel_download)
+    btn_md_next.clicked.connect(lambda: goto(2))
+    for _key, _btn in model_btns.items():
+        _btn.clicked.connect(lambda _checked=False, k=_key: on_download_one(k))
+    drop.clicked.connect(pick_audio)
+    drop.dropped.connect(use_audio)
+    btn_out.clicked.connect(pick_out)
     btn_start.clicked.connect(on_start)
     btn_cancel.clicked.connect(on_cancel)
-    trans_open.clicked.connect(on_open)
+    btn_open.clicked.connect(on_open)
+    btn_again.clicked.connect(lambda: goto(2))
 
-    # 启动流程：先备运行环境，再查模型；都就绪则直接进转谱页
+    # ---------- 首次进入：自动定位到该做的那一步 ----------
     def initial_check() -> None:
-        log_target["widget"] = model_log
-        if not ensure_runtime(emit, cancel):
+        if os.environ.get("JIANPU_FORCE_STEP", "").isdigit():
             return
+        # 第 1 步：体积与状态
+        spec = runtime_spec()
+        if spec and spec.get("size"):
+            emit("rt_size_text", f"下载体积 · {_human_size(spec['size'])}", None)
+
+        if not runtime_python().is_file():
+            emit("nav", 0, None)
+            emit("rt_progress", "尚未安装运行环境", 0.0)
+            return
+
+        emit("rt_progress", "运行环境已就绪", 1.0)
+        emit("rt_ready", "", None)
+        emit("nav", 1, None)
+
+        # 第 2 步：模型状态
         try:
             status = model_status(env)
-            ready = all(status.get(k, False) for k in MODEL_KEYS)
-            if ready:
-                model_status_label.setText("模型已就绪")
-                goto_transcribe()
-            else:
-                model_status_label.setText("模型未就绪，请点击下载模型")
         except Exception as exc:
-            model_status_label.setText(f"检查失败：{exc}")
+            emit("md_init", "", None)
+            logbox.append(f"模型状态检测失败：{exc}")
+            return
+        emit("md_init", "", status)
+        if all(status.get(k, False) for k in MODEL_KEYS):
+            emit("nav", 2, None)
 
     threading.Thread(target=initial_check, daemon=True).start()
 
+    force = os.environ.get("JIANPU_FORCE_STEP", "")
+    if force.isdigit():
+        goto(int(force))
+
+    shot = None
+    if "--shot" in sys.argv:
+        idx = sys.argv.index("--shot")
+        if len(sys.argv) > idx + 1:
+            shot = Path(sys.argv[idx + 1])
+            if shot.is_file():
+                shot.unlink()
+
     window.show()
+
+    # 调试用：自动开始下载，便于验证进度显示
+    if os.environ.get("JIANPU_AUTOSTART") == "1":
+        _one = os.environ.get("JIANPU_AUTOSTART_KEY")
+        _fn = (lambda: on_download_one(_one)) if _one else on_download_models
+        QTimer.singleShot(int(os.environ.get("JIANPU_AUTOSTART_DELAY", "5000")), _fn)
+
+    if shot is not None:
+        def _grab() -> None:
+            window.grab().save(str(shot))
+            app.quit()
+
+        QTimer.singleShot(int(os.environ.get("JIANPU_SHOT_DELAY", "1200")), _grab)
+
     app.exec()
 
 

@@ -15,17 +15,26 @@ def emit_stage(text: str) -> None:
     print(json.dumps({"stage": text}, ensure_ascii=False), flush=True)
 
 
+def _spawn_kwargs() -> dict:
+    if sys.platform == "win32":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {"start_new_session": True}
+
+
 def run_child(command: list[str]) -> None:
     process = subprocess.Popen(
         command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, bufsize=1, start_new_session=True,
+        text=True, bufsize=1, **_spawn_kwargs(),
     )
     assert process.stdout is not None
 
     def terminate(_signum, _frame):
         try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
+            if hasattr(os, "killpg"):
+                os.killpg(process.pid, signal.SIGTERM)
+            else:
+                process.terminate()
+        except (ProcessLookupError, OSError):
             pass
 
     previous = signal.signal(signal.SIGTERM, terminate)
@@ -47,13 +56,13 @@ def analyze(audio: Path, analysis_dir: Path) -> None:
 
     if not events.is_file():
         emit_stage("正在分析音符与和弦")
-        run_child([python, "-m", "manmantan.engines", "sheetsage", str(audio), str(analysis_dir / "sheetsage2")])
+        run_child([python, "-m", "jianpu.engines", "sheetsage", str(audio), str(analysis_dir / "sheetsage2")])
     else:
         emit_stage("谱面分析结果已存在，跳过")
 
     if not beats.is_file():
         emit_stage("正在分析拍点与小节")
-        run_child([python, "-m", "manmantan.engines", "beat", str(audio), str(analysis_dir / "beat_this")])
+        run_child([python, "-m", "jianpu.engines", "beat", str(audio), str(analysis_dir / "beat_this")])
     else:
         emit_stage("节拍分析结果已存在，跳过")
 
@@ -62,7 +71,7 @@ def analyze(audio: Path, analysis_dir: Path) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="漫漫弹音频分析流程")
+    parser = argparse.ArgumentParser(description="简谱助手音频分析流程")
     parser.add_argument("audio", type=Path)
     parser.add_argument("analysis_dir", type=Path)
     args = parser.parse_args()

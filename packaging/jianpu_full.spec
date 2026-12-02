@@ -3,25 +3,20 @@ import os
 
 APP_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(SPEC)))
 
-datas = [
-    (os.path.join(APP_ROOT, "src", "manmantan"), "src/manmantan"),
-]
-
-runtime_zip = os.path.join(APP_ROOT, "resources", "runtime_win.zip")
-if os.path.isfile(runtime_zip):
-    datas.append((runtime_zip, "."))
-
 a = Analysis(
     [os.path.join(APP_ROOT, "scripts", "app.py")],
     pathex=[APP_ROOT, os.path.join(APP_ROOT, "src")],
     binaries=[],
-    datas=datas,
+    datas=[
+        (os.path.join(APP_ROOT, "src", "jianpu"), "src/jianpu"),
+        (os.path.join(APP_ROOT, "resources", "runtime.tar.gz"), "."),
+    ],
     hiddenimports=[
-        "manmantan",
-        "manmantan.models",
-        "manmantan.engines",
-        "manmantan.pipeline",
-        "manmantan.musicxml",
+        "jianpu",
+        "jianpu.models",
+        "jianpu.engines",
+        "jianpu.pipeline",
+        "jianpu.musicxml",
         "PySide6.QtCore",
         "PySide6.QtGui",
         "PySide6.QtWidgets",
@@ -35,6 +30,11 @@ a = Analysis(
 pyz = PYZ(a.pure)
 exe = EXE(
     pyz, a.scripts, [], exclude_binaries=True,
-    name="ManManTan", console=False,
+    name="简谱助手", console=False,
 )
-coll = COLLECT(exe, a.binaries, a.zipfiles, a.datas, name="ManManTan")
+coll = COLLECT(exe, a.binaries, a.zipfiles, a.datas, name="简谱助手")
+app = BUNDLE(
+    coll,
+    name="简谱助手.app",
+    bundle_identifier="com.jianpu.transcriber",
+)

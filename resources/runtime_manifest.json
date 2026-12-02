@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "archives": {
+    "macos": {
+      "name": "runtime-macos.tar.gz",
+      "size": 308986834,
+      "sha256": "3ae2c3ac3bc1eaf2ec9fee127e3e87350ba1fff8f813a8ff4aa0e4d5cfae0015",
+      "urls": [
+        "https://www.modelscope.cn/datasets/panghu01/jianpu-assistant-runtime/resolve/master/runtime-macos.tar.gz"
+      ]
+    },
+    "windows": {
+      "name": "runtime_win.zip",
+      "size": null,
+      "sha256": null,
+      "urls": [
+        "https://github.com/frank1569/audio_to_musicxml/releases/download/runtime-win-v1/runtime_win.zip"
+      ]
+    }
+  }
+}
