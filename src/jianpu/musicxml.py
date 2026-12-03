@@ -120,12 +120,19 @@ def parse_note(token: str, fifths: int) -> Note:
     return Note(letter, alter, octave, duration, tie_next=bool(match.group("tie")))
 
 
-def parse_abc(path: Path) -> tuple[dict[str, list[Measure]], dict[str, str], int, int]:
+def parse_abc(path: Path) -> tuple[dict[str, list[Measure]], dict[str, str], int, int, int]:
+    """解析 ABC，返回 voices、声部名、调号、速度，以及 L: 的单位分母。
+
+    单位分母（unit_denom）决定一个记谱单位等于多少分音符：L:1/16 → 16，
+    L:1/32 → 32。模型输出的 L: 并不固定（实测既有 1/16 也有 1/32），
+    忽略它会让整首谱子的时值翻倍。
+    """
     voices: dict[str, list[Measure]] = {}
     names: dict[str, str] = {}
     current: str | None = None
     beats, beat_type = 4, 4
     fifths, tempo = 1, 105
+    unit_denom = 16
     section: str | None = None
 
     for raw in path.read_text(encoding="utf-8").splitlines():
@@ -145,6 +152,11 @@ def parse_abc(path: Path) -> tuple[dict[str, list[Measure]], dict[str, str], int
                 names[current] = name.group(1) if name else current
                 names[current + "_snm"] = short.group(1) if short else current
             continue
+        if line.startswith("L:"):
+            match = re.search(r"(\d+)\s*$", line[2:].strip())
+            if match and int(match.group(1)) > 0:
+                unit_denom = int(match.group(1))
+            continue
         if line.startswith("M:"):
             beats, beat_type = (int(part) for part in line[2:].strip().split("/"))
             continue
@@ -156,7 +168,7 @@ def parse_abc(path: Path) -> tuple[dict[str, list[Measure]], dict[str, str], int
             if match:
                 tempo = int(match.group(1))
             continue
-        if line.startswith(("L:", "X:", "T:")) or current is None:
+        if line.startswith(("X:", "T:")) or current is None:
             continue
 
         for segment in line.split("|"):
@@ -200,11 +212,23 @@ def parse_abc(path: Path) -> tuple[dict[str, list[Measure]], dict[str, str], int
                     pending.add(key)
                 elif event.tie_next:
                     event.tie_next = False
-    return voices, names, fifths, tempo
+    return voices, names, fifths, tempo, unit_denom
+
+
+def _write_type(note_el: ET.Element, duration: int, unit_denom: int) -> None:
+    """写出 <type> 与附点。<type> 以十六分音符为基准，需要按 L: 归一化。"""
+    sixteenths = duration * 16 // unit_denom if unit_denom else duration
+    note_type, dots = DURATION_TYPES.get(sixteenths, ("quarter", 0))
+    ET.SubElement(note_el, "type").text = note_type
+    for _ in range(dots):
+        ET.SubElement(note_el, "dot")
 
 
 def build(voices: dict[str, list[Measure]], names: dict[str, str],
-          fifths: int, tempo: int, title: str) -> ET.Element:
+          fifths: int, tempo: int, title: str, unit_denom: int = 16) -> ET.Element:
+    # 每四分音符的 divisions 数：L:1/16 → 4，L:1/32 → 8，L:1/8 → 2。
+    # 这样 ABC 里的时值数字可以直接当 MusicXML 的 duration 用。
+    divisions = max(1, unit_denom // 4)
     score = ET.Element("score-partwise", version="4.0")
     work = ET.SubElement(score, "work")
     ET.SubElement(work, "work-title").text = title
@@ -250,7 +274,7 @@ def build(voices: dict[str, list[Measure]], names: dict[str, str],
             if needs_attributes:
                 attrs = ET.SubElement(node, "attributes")
                 if measure_index == 0:
-                    ET.SubElement(attrs, "divisions").text = "4"
+                    ET.SubElement(attrs, "divisions").text = str(divisions)
                     key = ET.SubElement(attrs, "key")
                     ET.SubElement(key, "fifths").text = str(fifths)
                     clef = ET.SubElement(attrs, "clef")
@@ -295,7 +319,7 @@ def build(voices: dict[str, list[Measure]], names: dict[str, str],
                     ET.SubElement(note, "rest", {"measure": "yes"} if event.full_measure_rest else {})
                     if event.full_measure_rest:
                         ET.SubElement(note, "duration").text = str(
-                            measure.time_beats * (16 // measure.time_type)
+                            measure.time_beats * unit_denom // max(1, measure.time_type)
                         )
                         continue
                 else:
@@ -309,31 +333,48 @@ def build(voices: dict[str, list[Measure]], names: dict[str, str],
                     ET.SubElement(note, "tie", type="stop")
                 if event.tie_next:
                     ET.SubElement(note, "tie", type="start")
-                note_type, dots = DURATION_TYPES.get(event.duration, ("quarter", 0))
-                ET.SubElement(note, "type").text = note_type
-                for _ in range(dots):
-                    ET.SubElement(note, "dot")
+                # DURATION_TYPES 以十六分音符为单位，先按 L: 归一化再查表
+                _write_type(note, event.duration, unit_denom)
                 if event.tie_stop or event.tie_next:
                     notations = ET.SubElement(note, "notations")
                     if event.tie_stop:
                         ET.SubElement(notations, "tied", type="stop")
                     if event.tie_next:
                         ET.SubElement(notations, "tied", type="start")
+
+            # 模型偶尔会写出没填满的小节（弱起、气口处）。补一个尾部休止，
+            # 否则该小节的音值短于拍号，导入后小节线会错位。
+            target = measure.time_beats * unit_denom // max(1, measure.time_type)
+            filled = sum(target if event.full_measure_rest else event.duration
+                         for event in measure.events)
+            if 0 < filled < target:
+                note = ET.SubElement(node, "note")
+                ET.SubElement(note, "rest")
+                ET.SubElement(note, "duration").text = str(target - filled)
+                _write_type(note, target - filled, unit_denom)
     return score
+
+
+AUTO = "自动"
 
 
 def convert(abc: Path, output: Path, title: str,
             bpm: float | None = None, meter: str | None = None) -> None:
-    voices, names, fifths, tempo = parse_abc(abc)
+    """bpm / meter 为 None 或 "自动" 时沿用谱面自带的速度与拍号。
+
+    注意：手动指定 meter 只会改写每小节的 <time> 标记，不会重新切分音值，
+    选成与实际音值不符的拍号会让小节超长。
+    """
+    voices, names, fifths, tempo, unit_denom = parse_abc(abc)
     if bpm:
         tempo = round(bpm)
-    if meter:
+    if meter and meter != AUTO:
         beats, beat_type = (int(part) for part in meter.split("/"))
         for measures in voices.values():
             for measure in measures:
                 measure.time_beats = beats
                 measure.time_type = beat_type
-    score = build(voices, names, fifths, tempo, title)
+    score = build(voices, names, fifths, tempo, title, unit_denom)
     output.parent.mkdir(parents=True, exist_ok=True)
     xml = ET.tostring(score, encoding="utf-8", xml_declaration=True)
     doctype = (
@@ -350,7 +391,7 @@ def main() -> int:
     parser.add_argument("-o", "--output", type=Path, required=True)
     parser.add_argument("--title", default="")
     parser.add_argument("--bpm", type=float)
-    parser.add_argument("--meter", choices=("2/4", "3/4", "4/4", "6/8"))
+    parser.add_argument("--meter", choices=("2/4", "3/4", "4/4", "6/8", AUTO))
     args = parser.parse_args()
     try:
         title = args.title or args.abc.stem

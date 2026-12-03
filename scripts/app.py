@@ -349,8 +349,7 @@ def ensure_runtime(emit, cancel: threading.Event) -> bool:
     if not (runtime_dir / "pyvenv.cfg").is_file():
         emit("rt_progress", "正在创建运行环境…", None)
         result = subprocess.run([uv, "venv", str(runtime_dir)],
-                                capture_output=True, text=True,
-                                encoding="utf-8", errors="replace", **spawn_kwargs())
+                                capture_output=True, text=True, **spawn_kwargs())
         if result.returncode != 0:
             emit("rt_error", result.stderr[-400:])
             return False
@@ -476,8 +475,7 @@ def stream_command(cmd: list[str], env: dict[str, str], emit, cancel: threading.
     emit("log", "$ " + " ".join(str(c) for c in cmd))
     proc = subprocess.Popen(
         [str(c) for c in cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, encoding="utf-8", errors="replace", env=env, bufsize=1,
-        **spawn_kwargs(),
+        text=True, env=env, bufsize=1, **spawn_kwargs(),
     )
     _ACTIVE_PROCS.append(proc)
     assert proc.stdout is not None
@@ -507,8 +505,7 @@ def stream_command(cmd: list[str], env: dict[str, str], emit, cancel: threading.
 
 def model_status(env: dict[str, str]) -> dict[str, bool]:
     result = subprocess.run([python_exe(), "-m", "jianpu.models", "status"], env=env,
-                            capture_output=True, text=True, encoding="utf-8",
-                            errors="replace", timeout=180, **spawn_kwargs())
+                            capture_output=True, text=True, timeout=180, **spawn_kwargs())
     if result.returncode != 0:
         raise RuntimeError(result.stderr[-500:])
     return json.loads(result.stdout.strip().splitlines()[-1])
@@ -519,7 +516,7 @@ def download_models(keys: list[str], env: dict[str, str], emit, cancel: threadin
     proc = subprocess.Popen(
         [python_exe(), "-m", "jianpu.models", "download", *keys],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-        encoding="utf-8", errors="replace", env=env, bufsize=1, **spawn_kwargs(),
+        env=env, bufsize=1, **spawn_kwargs(),
     )
     _ACTIVE_PROCS.append(proc)
     assert proc.stdout is not None
@@ -583,7 +580,7 @@ def transcribe(audio: Path, bpm: float | None, meter: str, output: Path,
             "--output", str(output), "--title", audio.stem]
     if bpm is not None:
         cmd2.extend(["--bpm", str(bpm)])
-    if meter:
+    if meter and meter != "自动":
         cmd2.extend(["--meter", meter])
     rc = stream_command(cmd2, env, emit, cancel)
     if rc is None:
@@ -622,8 +619,8 @@ def run_selftest(target: Path) -> None:
                  "import sys, torch, transformers;"
                  "print(sys.version.split()[0], 'torch', torch.__version__,"
                  "'transformers', transformers.__version__)"],
-                capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=180, env=env, **spawn_kwargs())
+                capture_output=True, text=True, timeout=180, env=env,
+                **spawn_kwargs())
             info["runtime_versions"] = (proc.stdout or proc.stderr).strip()[-300:]
         except Exception as exc:
             info["runtime_versions"] = f"error: {exc}"
@@ -1046,13 +1043,19 @@ def main() -> None:
     mc.setContentsMargins(18, 14, 18, 14)
     mc.setSpacing(10)
     mc.addWidget(QLabel("BPM"))
-    bpm_edit = QLineEdit("120")
+    bpm_edit = QLineEdit()
+    bpm_edit.setPlaceholderText("自动")
+    bpm_edit.setToolTip("留空表示沿用模型估计的速度。只有模型估错时才需要手动填。")
     bpm_edit.setMaximumWidth(72)
     mc.addWidget(bpm_edit)
     mc.addSpacing(14)
     mc.addWidget(QLabel("拍号"))
     meter_combo = QComboBox()
-    meter_combo.addItems(["2/4", "3/4", "4/4", "6/8"])
+    meter_combo.addItems(["自动", "2/4", "3/4", "4/4", "6/8"])
+    meter_combo.setToolTip(
+        "默认沿用谱面自带拍号。手动指定只会改拍号标记、不重新切分音值，\n"
+        "如果和实际音值不符，导出后每小节会显示超长。"
+    )
     meter_combo.setMaximumWidth(90)
     mc.addWidget(meter_combo)
     mc.addSpacing(14)
