@@ -100,7 +100,8 @@ def decode_audio(source: Path, wav: Path, sample_rate: int) -> None:
         binary, "-nostdin", "-v", "error", "-y", "-i", str(source),
         "-ac", "1", "-ar", str(sample_rate), "-c:a", "pcm_s16le", str(wav),
     ]
-    result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True,
+                            text=True, encoding="utf-8", errors="replace")
     if result.returncode or not wav.is_file():
         raise RuntimeError(f"音频解码失败：{result.stderr[-800:]}")
 

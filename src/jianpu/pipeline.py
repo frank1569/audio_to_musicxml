@@ -24,7 +24,8 @@ def _spawn_kwargs() -> dict:
 def run_child(command: list[str]) -> None:
     process = subprocess.Popen(
         command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, bufsize=1, **_spawn_kwargs(),
+        text=True, encoding="utf-8", errors="replace", bufsize=1,
+        **_spawn_kwargs(),
     )
     assert process.stdout is not None
 
