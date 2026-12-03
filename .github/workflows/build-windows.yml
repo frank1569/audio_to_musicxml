@@ -20,7 +20,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.rebuild_runtime
     runs-on: windows-latest
     env:
-      MS_TOKEN: ${{ secrets.MODELSCOPE_TOKEN }}
+      MS_TOKEN: ${{ secrets.MODELSCOPE_TOKEN || secrets.MS_TOKEN || secrets.MODELSCOPE_API_TOKEN }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4

@@ -22,14 +22,17 @@ Windows 版不能在 macOS 上交叉编译，统一用 GitHub Actions 构建（�
 构建完成后可以直接从滚动 Release 下载（推荐）：
 
 ```text
+https://github.com/frank1569/audio_to_musicxml/releases/download/win-latest/JianpuAssistant-Setup-x64.exe
 https://github.com/frank1569/audio_to_musicxml/releases/download/win-latest/JianpuAssistant-windows-x64.zip
 ```
 
+- `JianpuAssistant-Setup-x64.exe`：单文件安装程序（Inno Setup），双击装到
+  `C:\Program Files\JianpuAssistant`，自动建开始菜单/桌面快捷方式，带卸载项。
+- `JianpuAssistant-windows-x64.zip`：绿色版，解压后运行 `JianpuAssistant\JianpuAssistant.exe`。
+
 也可以在 Actions 页面下载 artifact `JianpuAssistant-windows-x64`（保留 14 天）。
 
-解压后运行 `JianpuAssistant\JianpuAssistant.exe` 即可。
-
-打 `v` 开头的 tag 也会触发构建，并自动把 zip 挂到该 tag 的 Release 上。
+打 `v` 开头的 tag 也会触发构建，并自动把两个产物挂到该 tag 的 Release 上。
 
 ## 运行时分发
 
@@ -40,14 +43,19 @@ https://github.com/frank1569/audio_to_musicxml/releases/download/win-latest/Jian
   "name": "runtime_win.zip",
   "size": 812345678,
   "sha256": "…",
-  "urls": ["https://…/runtime_win.zip"]
+  "urls": [
+    "https://www.modelscope.cn/datasets/panghu01/jianpu-assistant-runtime/resolve/master/runtime_win.zip",
+    "https://github.com/…/releases/download/runtime-win-v1/runtime_win.zip"
+  ]
 }
 ```
 
-- 默认地址是 GitHub Release `runtime-win-v1` 的资源。
-- 想换成国内更快的魔搭：给仓库配置 secret `MODELSCOPE_TOKEN`，运行时任务会额外上传一份；
-  再把仓库变量 `WINDOWS_RUNTIME_URLS` 设为魔搭地址（可逗号分隔多个，按顺序回退），下次
-  `rebuild_runtime` 时清单就会优先写魔搭链接。
+- 主源走魔搭（`panghu01/jianpu-assistant-runtime`，国内直连，不会像 GitHub 那样超时），
+  GitHub Release 只作兜底；程序按 `urls` 顺序回退，任一源 404/超时都会自动换下一个。
+- `rebuild_runtime` 时，CI 重建完 `runtime_win.zip` 会先传 GitHub Release，再用仓库 secret
+  `MODELSCOPE_TOKEN` 镜像到魔搭数据集（`--namespace panghu01`）。该步骤失败不会中断构建，
+  只是魔搭源暂时不可用。
+- 想临时换源：给仓库变量 `WINDOWS_RUNTIME_URLS` 填逗号分隔的地址，会覆盖默认顺序。
 
 ## 本机打包（可选）
 
@@ -69,7 +77,11 @@ resources/runtime_win.zip
 windows_runtime_entry.json
 release_windows/JianpuAssistant/JianpuAssistant.exe
 release_windows/JianpuAssistant-windows-x64.zip
+release_windows/JianpuAssistant-Setup-x64.exe
 ```
+
+本机要生成安装包，需先装 [Inno Setup 6](https://jrsoftware.org/isinfo.php)（`choco install innosetup`）；
+没装时脚本会跳过安装包、只出 zip。
 
 ## 首次启动流程
 
