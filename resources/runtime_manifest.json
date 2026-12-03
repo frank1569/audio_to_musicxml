@@ -11,8 +11,8 @@
     },
     "windows": {
       "name": "runtime_win.zip",
-      "size": 479576583,
-      "sha256": "ef40dcbb78ebc0a111f0d829b3f4cfcdee239d6b2bf1ee2562fa03e35d931dff",
+      "size": 479579293,
+      "sha256": "b0bdfc68b7be8159b0790de7917a550ec92e24c497de53381045802ce1d93567",
       "urls": [
         "https://www.modelscope.cn/datasets/panghu01/jianpu-assistant-runtime/resolve/master/runtime_win.zip",
         "https://github.com/frank1569/audio_to_musicxml/releases/download/runtime-win-v1/runtime_win.zip"
