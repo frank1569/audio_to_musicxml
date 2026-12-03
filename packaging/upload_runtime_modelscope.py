@@ -35,12 +35,12 @@ def main() -> None:
         raise SystemExit(f"找不到归档：{src}")
 
     api = HubApi(token=args.token)
-    info = api.whoami()
-    user = getattr(info, "username", None) or getattr(info, "name", None)
-    if args.namespace:
-        user = args.namespace
+    user = args.namespace
     if not user:
-        raise SystemExit(f"无法解析用户名：{info}")
+        info = api.whoami()
+        user = getattr(info, "username", None) or getattr(info, "name", None)
+    if not user:
+        raise SystemExit("无法解析用户名，请用 --namespace 指定")
     repo_id = f"{user}/{args.repo}"
     print(f"账号：{user}  仓库：{repo_id}  文件：{src.name} ({src.stat().st_size/1e6:.1f} MB)")
 

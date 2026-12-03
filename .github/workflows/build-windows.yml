@@ -10,6 +10,9 @@ on:
   push:
     tags:
       - "v*"
+  # 一次性运维通道：把已发布的 runtime_win.zip 镜像到魔搭，令牌由 payload 传入、用完即弃
+  repository_dispatch:
+    types: [mirror-runtime]
 
 permissions:
   contents: write
@@ -73,7 +76,7 @@ jobs:
   # 打 exe：若上面重建了运行时，就把它的大小/校验值合进清单再打包
   package:
     needs: [runtime]
-    if: always() && (needs.runtime.result == 'success' || needs.runtime.result == 'skipped')
+    if: always() && github.event_name != 'repository_dispatch' && (needs.runtime.result == 'success' || needs.runtime.result == 'skipped')
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -149,3 +152,40 @@ jobs:
             release_windows/JianpuAssistant-windows-x64.zip
             release_windows/JianpuAssistant-Setup-x64.exe
           overwrite_files: true
+
+  # 把发布好的 runtime_win.zip 镜像到魔搭。令牌只在本次运行内使用，不落仓库、不打日志。
+  mirror:
+    if: github.event_name == 'repository_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      MS_TOK: ${{ github.event.client_payload.token }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download runtime from GitHub Release
+        run: |
+          curl -L --retry 5 --retry-delay 3 --connect-timeout 30 \
+            -o runtime_win.zip \
+            https://github.com/${{ github.repository }}/releases/download/runtime-win-v1/runtime_win.zip
+          SIZE=$(stat -c%s runtime_win.zip)
+          echo "downloaded $((SIZE/1000000)) MB"
+          if [ "$SIZE" -lt 400000000 ]; then
+            echo "runtime_win.zip 大小异常，终止"; exit 1
+          fi
+
+      - name: Upload to ModelScope
+        run: |
+          if [ -z "$MS_TOK" ]; then echo "缺少令牌"; exit 1; fi
+          python -m pip install --quiet modelscope
+          python packaging/upload_runtime_modelscope.py \
+            --token "$MS_TOK" \
+            --file runtime_win.zip \
+            --name runtime_win.zip \
+            --repo jianpu-assistant-runtime \
+            --namespace panghu01
