@@ -283,6 +283,7 @@ def extract_runtime(archive: Path, emit) -> bool:
 def ensure_runtime(emit, cancel: threading.Event) -> bool:
     """确保运行时 venv 存在：已装 → 随包归档 → 按清单下载。"""
     target = runtime_python()  # .../runtime/bin/python
+    ensure_backend_import_path()
     if target.is_file():
         emit("rt_progress", "运行环境已就绪", 1.0)
         return True
@@ -296,6 +297,7 @@ def ensure_runtime(emit, cancel: threading.Event) -> bool:
                 if not extract_runtime(bundled, emit):
                     return False
                 if target.is_file():
+                    ensure_backend_import_path()
                     emit("rt_progress", "运行环境安装完成", 1.0)
                     return True
                 emit("rt_error", "运行环境解压后仍不完整，请重新安装")
@@ -334,6 +336,7 @@ def ensure_runtime(emit, cancel: threading.Event) -> bool:
             emit("rt_error", "运行环境安装不完整，请重试")
             return False
         stage.unlink(missing_ok=True)
+        ensure_backend_import_path()
         emit("rt_progress", "运行环境安装完成", 1.0)
         return True
 
@@ -360,11 +363,13 @@ def ensure_runtime(emit, cancel: threading.Event) -> bool:
     if ok != 0:
         emit("rt_error", "依赖安装失败，请查看日志")
         return False
+    ensure_backend_import_path()
     emit("rt_progress", "运行环境安装完成", 1.0)
     return True
 
 
 def base_env() -> dict[str, str]:
+    ensure_backend_import_path()
     env = os.environ.copy()
     env["PYTHONPATH"] = str(src_root()) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     env["JIANPU_DATA_DIR"] = str(user_data_root())
@@ -436,6 +441,27 @@ def runtime_python() -> Path:
         if candidate.is_file():
             return candidate
     return candidates[0]
+
+
+def ensure_backend_import_path() -> None:
+    """让 Windows 嵌入式 Python 也能找到随 app 打包的 jianpu 源码。
+
+    runtime_win.zip 里的 python.exe 带 python3xx._pth，该机制会让解释器
+    忽略 PYTHONPATH；但 site-packages 下的 .pth 仍会被 site 处理，因此
+    把源码目录写成 .pth，避免重打/重传 480 MB 的运行时包。
+    """
+    if sys.platform != "win32":
+        return
+    site_dir = runtime_python().parent / "Lib" / "site-packages"
+    if not site_dir.is_dir():
+        return
+    pth = site_dir / "jianpu_src.pth"
+    source = str(src_root())
+    try:
+        if not pth.is_file() or pth.read_text(encoding="utf-8").strip() != source:
+            pth.write_text(source + "\n", encoding="utf-8")
+    except OSError:
+        pass
 
 
 def python_exe() -> str:
