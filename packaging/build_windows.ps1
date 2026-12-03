@@ -98,7 +98,11 @@ else {
   if ($urls.Count -eq 0) {
     $repo = $env:GITHUB_REPOSITORY
     if (-not $repo) { $repo = "frank1569/audio_to_musicxml" }
-    $urls = @("https://github.com/$repo/releases/download/runtime-win-v1/runtime_win.zip")
+    # 主源走魔搭（国内直连，不会像 GitHub 那样超时），GitHub Release 仅作兜底
+    $urls = @(
+      "https://www.modelscope.cn/datasets/panghu01/jianpu-assistant-runtime/resolve/master/runtime_win.zip",
+      "https://github.com/$repo/releases/download/runtime-win-v1/runtime_win.zip"
+    )
   }
 
   $entry = [ordered]@{
@@ -150,7 +154,29 @@ $releaseZip = Join-Path $release "JianpuAssistant-windows-x64.zip"
 if (Test-Path $releaseZip) { Remove-Item $releaseZip -Force }
 Compress-Archive -Path $releaseApp -DestinationPath $releaseZip -CompressionLevel Optimal
 
+Write-Host "==> Building single-file installer (Inno Setup)"
+$iscc = $null
+foreach ($base in @(${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
+  if (-not $base) { continue }
+  $cand = Join-Path $base "Inno Setup 6\ISCC.exe"
+  if (Test-Path $cand) { $iscc = $cand; break }
+}
+if ($iscc) {
+  $iss = Join-Path $PSScriptRoot "windows_installer.iss"
+  & $iscc $iss
+  if ($LASTEXITCODE -ne 0) { throw "Inno Setup compile failed (exit $LASTEXITCODE)" }
+  $setupExe = Join-Path $release "JianpuAssistant-Setup-x64.exe"
+  if (-not (Test-Path $setupExe)) { throw "Installer output missing: $setupExe" }
+  Write-Host ("SETUP_SIZE=" + (Get-Item $setupExe).Length)
+}
+else {
+  Write-Warning "ISCC.exe not found; skipped installer. Install Inno Setup 6 to produce Setup.exe."
+}
+
 Write-Host "==> Done"
 Write-Host "EXE: $releaseApp\JianpuAssistant.exe"
 Write-Host "ZIP: $releaseZip"
 Write-Host ("ZIP_SIZE=" + (Get-Item $releaseZip).Length)
+if (Test-Path (Join-Path $release "JianpuAssistant-Setup-x64.exe")) {
+  Write-Host "SETUP: $(Join-Path $release 'JianpuAssistant-Setup-x64.exe')"
+}

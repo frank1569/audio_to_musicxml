@@ -24,6 +24,7 @@ def main() -> None:
     ap.add_argument("--file", default="resources/runtime.tar.gz")
     ap.add_argument("--name", default="runtime-macos.tar.gz")
     ap.add_argument("--repo", default="jianpu-assistant-runtime")
+    ap.add_argument("--namespace", default="", help="数据集所属用户名，默认取令牌账号（如 panghu01）")
     ap.add_argument("--private", action="store_true", help="默认公开，加此参数则私有")
     args = ap.parse_args()
 
@@ -36,6 +37,8 @@ def main() -> None:
     api = HubApi(token=args.token)
     info = api.whoami()
     user = getattr(info, "username", None) or getattr(info, "name", None)
+    if args.namespace:
+        user = args.namespace
     if not user:
         raise SystemExit(f"无法解析用户名：{info}")
     repo_id = f"{user}/{args.repo}"

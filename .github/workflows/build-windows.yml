@@ -34,6 +34,12 @@ jobs:
         shell: pwsh
         run: |
           $urls = "${{ vars.WINDOWS_RUNTIME_URLS }}"
+          if (-not $urls) {
+            # 魔搭优先（国内直连），GitHub 只作兜底
+            $ms = "https://www.modelscope.cn/datasets/panghu01/jianpu-assistant-runtime/resolve/master/runtime_win.zip"
+            $gh = "https://github.com/${{ github.repository }}/releases/download/runtime-win-v1/runtime_win.zip"
+            $urls = "$ms,$gh"
+          }
           .\packaging\build_windows.ps1 -RuntimeOnly -RuntimeUrls "$urls"
           Get-Content windows_runtime_entry.json
 
@@ -49,11 +55,13 @@ jobs:
 
       - name: Mirror runtime to ModelScope (optional)
         if: env.MS_TOKEN != ''
+        continue-on-error: true
         shell: pwsh
         run: |
           python -m pip install --quiet modelscope
           python packaging/upload_runtime_modelscope.py --token $env:MS_TOKEN `
-            --file resources/runtime_win.zip --name runtime_win.zip --repo jianpu-assistant-runtime
+            --file resources/runtime_win.zip --name runtime_win.zip `
+            --repo jianpu-assistant-runtime --namespace panghu01
 
       - name: Upload manifest entry
         uses: actions/upload-artifact@v4
@@ -97,6 +105,14 @@ jobs:
           manifest.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
           print("size:", entry["size"], "sha256:", entry["sha256"])
 
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            throw "Inno Setup 未安装成功，无法生成单文件安装包"
+          }
+
       - name: Build Windows package
         shell: pwsh
         run: .\packaging\build_windows.ps1 -SkipRuntime
@@ -112,7 +128,9 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: release_windows/JianpuAssistant-windows-x64.zip
+          files: |
+            release_windows/JianpuAssistant-windows-x64.zip
+            release_windows/JianpuAssistant-Setup-x64.exe
           overwrite_files: true
 
       # 手动触发时挂到一个固定的滚动 Release，方便直接下载测试（不受 artifact 14 天过期影响）
@@ -124,6 +142,10 @@ jobs:
           name: "Windows 最新构建"
           body: |
             简谱助手 Windows 版，由 GitHub Actions 自动构建。
+            推荐下载 `JianpuAssistant-Setup-x64.exe`（双击安装，自动建快捷方式）。
+            `JianpuAssistant-windows-x64.zip` 为绿色版，解压后运行 exe。
             提交：${{ github.sha }}
-          files: release_windows/JianpuAssistant-windows-x64.zip
+          files: |
+            release_windows/JianpuAssistant-windows-x64.zip
+            release_windows/JianpuAssistant-Setup-x64.exe
           overwrite_files: true
