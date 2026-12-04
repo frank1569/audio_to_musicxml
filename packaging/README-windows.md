@@ -88,6 +88,8 @@ release_windows/JianpuAssistant-Setup-x64.exe
 1. 第 1 步点「下载并安装运行环境」→ 解压到 `%LOCALAPPDATA%\JianpuAssistant\runtime`。
 2. 第 2 步分别下载谱面分析模型（SheetSage2 + MERT）与节拍模型（Beat This!）。
 3. 第 3 步选择音频，可调「解析线程」（默认按物理核数）；「分析缓存」一栏会显示当前曲子是否已分析过，可一键清除后重新分析。
+   勾选「分离人声后再转谱」会先分离人声，再用人声轨与原始混音各转一次谱并合并，旋律更干净但耗时约翻倍；
+   该功能需要第 2 步额外下载人声分离模型（约 334 MB，可选）。
 4. 第 4 步导出 MusicXML。
 
 ## 注意事项

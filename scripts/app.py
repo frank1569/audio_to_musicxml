@@ -23,12 +23,20 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 BRAND = "简谱助手"
-MODEL_KEYS = ("score_analysis", "beat")
-MODEL_LABELS = {"score_analysis": "谱面分析模型", "beat": "节拍分析模型"}
+MODEL_KEYS = ("score_analysis", "beat", "separate")
+# 只有这两个是转谱必需；人声分离模型仅在开启「分离人声」时才会用到
+REQUIRED_MODELS = ("score_analysis", "beat")
+MODEL_LABELS = {
+    "score_analysis": "谱面分析模型",
+    "beat": "节拍分析模型",
+    "separate": "人声分离模型",
+}
 MODEL_HINTS = {
     "score_analysis": "识别音符、和弦与调性（约 2.6 GB）",
     "beat": "识别拍点与小节线（约 77 MB）",
+    "separate": "分离歌声与伴奏，旋律更干净（可选，约 334 MB）",
 }
+MODE_FILE = "analysis_mode.json"
 
 BG = "#F7F6F1"
 CARD = "#FFFFFF"
@@ -184,6 +192,15 @@ def _analysis_caches(parent: Path) -> list[Path]:
         )
     except OSError:
         return []
+
+
+def _cache_separate(folder: Path) -> bool:
+    """读取分析缓存里记录的转谱方式（人声分离开关）。"""
+    try:
+        payload = json.loads((folder / MODE_FILE).read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(payload.get("separate"))
 
 
 def _dir_size(path: Path) -> int:
@@ -583,11 +600,17 @@ def download_models(keys: list[str], env: dict[str, str], emit, cancel: threadin
 
 
 def transcribe(audio: Path, bpm: float | None, meter: str, output: Path,
-               analysis_dir: Path, env: dict[str, str], emit, cancel: threading.Event) -> Path | None:
+               analysis_dir: Path, env: dict[str, str], emit, cancel: threading.Event,
+               separate: bool = False) -> Path | None:
     # 阶段 1：调用独立分析流程
     cmd1 = [python_exe(), "-m", "jianpu.pipeline", str(audio), str(analysis_dir)]
+    if separate:
+        cmd1.append("--separate")
     emit("phase", "阶段 1 / 2")
-    emit("status", "正在分析音频与转谱（首次加载模型约需数分钟）…")
+    if separate:
+        emit("status", "正在分离人声并分别转谱（人声分离较慢，请耐心等待）…")
+    else:
+        emit("status", "正在分析音频与转谱（首次加载模型约需数分钟）…")
     rc = stream_command(cmd1, env, emit, cancel)
     if rc is None:
         return None
@@ -673,7 +696,7 @@ def main() -> None:
     from PySide6.QtGui import (QBrush, QColor, QFont, QLinearGradient, QPainter,
                                QPainterPath, QPen)
     from PySide6.QtWidgets import (
-        QApplication, QComboBox, QFileDialog, QFrame, QGraphicsOpacityEffect,
+        QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGraphicsOpacityEffect,
         QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton,
         QScrollArea, QSizePolicy, QStackedWidget, QTextEdit, QVBoxLayout, QWidget,
     )
@@ -688,8 +711,8 @@ def main() -> None:
 
         def __init__(self, parent=None) -> None:
             super().__init__(parent)
-            self.setMinimumHeight(132)
-            self.setMaximumHeight(132)
+            self.setMinimumHeight(120)
+            self.setMaximumHeight(120)
 
             lay = QVBoxLayout(self)
             lay.setContentsMargins(28, 22, 28, 22)
@@ -857,7 +880,7 @@ def main() -> None:
 
     window = QWidget()
     window.setWindowTitle(BRAND)
-    window.resize(960, 860)
+    window.resize(960, 900)
     window.setMinimumSize(800, 600)
     window.setStyleSheet(f"""
         QWidget {{ background: {BG}; color: {TEXT};
@@ -996,7 +1019,8 @@ def main() -> None:
     md_title = QLabel("第 2 步 · 下载转谱模型")
     md_title.setObjectName("h2")
     mdl.addWidget(md_title)
-    md_desc = QLabel("两个模型配合工作：一个识别音符与调性，一个识别拍点与小节。")
+    md_desc = QLabel("谱面与节拍两个模型必须就绪；人声分离模型是可选的，"
+                     "只有开启「分离人声后再转谱」时才需要。")
     md_desc.setObjectName("sub")
     md_desc.setWordWrap(True)
     mdl.addWidget(md_desc)
@@ -1061,7 +1085,7 @@ def main() -> None:
     au_page = QWidget()
     al = QVBoxLayout(au_page)
     al.setContentsMargins(0, 4, 0, 0)
-    al.setSpacing(8)
+    al.setSpacing(6)
 
     au_title = QLabel("第 3 步 · 选择音频")
     au_title.setObjectName("h2")
@@ -1112,8 +1136,38 @@ def main() -> None:
     perf_card = QFrame()
     perf_card.setObjectName("card")
     pv = QVBoxLayout(perf_card)
-    pv.setContentsMargins(18, 12, 18, 12)
-    pv.setSpacing(10)
+    pv.setContentsMargins(18, 10, 18, 10)
+    pv.setSpacing(9)
+
+    sep_row = QHBoxLayout()
+    sep_row.setSpacing(10)
+    sep_check = QCheckBox("分离人声后再转谱")
+    sep_check.setToolTip(
+        "先用人声分离模型把歌声从伴奏里抽出来，再分别对人声轨和原始混音各转一次谱，\n"
+        "最后合并：人声被伴奏盖住时旋律更完整（间奏的乐器旋律仍从混音里补）。\n"
+        "代价是多一次分离、多一遍谱面分析，整体耗时大约翻一倍。"
+    )
+    sep_row.addWidget(sep_check)
+    sep_hint = QLabel("旋律更干净，耗时约翻一倍")
+    sep_hint.setObjectName("sub")
+    sep_row.addWidget(sep_hint)
+    sep_row.addStretch(1)
+    sep_state = QLabel("")
+    sep_state.setObjectName("sub")
+    sep_row.addWidget(sep_state)
+    btn_sep_get = QPushButton("去下载")
+    btn_sep_get.setObjectName("small")
+    btn_sep_get.setToolTip("到第 2 步下载人声分离模型（约 334 MB）")
+    btn_sep_get.hide()
+    sep_row.addWidget(btn_sep_get)
+    pv.addLayout(sep_row)
+
+    sep_divider = QFrame()
+    sep_divider.setFrameShape(QFrame.HLine)
+    sep_divider.setFixedHeight(1)
+    sep_divider.setStyleSheet(f"background: {LINE}; border: none;")
+    pv.addWidget(sep_divider)
+
     pc = QHBoxLayout()
     pc.setSpacing(10)
     pc.addWidget(QLabel("解析线程"))
@@ -1151,6 +1205,37 @@ def main() -> None:
 
     thread_combo.currentIndexChanged.connect(on_threads_changed)
 
+    sep_check.setChecked(bool(load_settings().get("separate")))
+
+    def refresh_separate_state(*_args) -> None:
+        """勾了分离但没下模型时，提示并挡住「开始转谱」。"""
+        want = sep_check.isChecked()
+        ready = bool(model_ready.get("separate"))
+        if want and not ready:
+            sep_state.setText("未下载人声分离模型")
+            sep_state.setStyleSheet("color: #B4453B;")
+            btn_sep_get.show()
+        elif want:
+            sep_state.setText("模型已就绪")
+            sep_state.setStyleSheet(f"color: {ACCENT};")
+            btn_sep_get.hide()
+        else:
+            sep_state.setText("" if ready else "模型未下载（可选）")
+            sep_state.setStyleSheet(f"color: {MUTED};")
+            btn_sep_get.hide()
+        btn_start.setEnabled(not (want and not ready) and not busy["tx"])
+        refresh_cache_state()
+
+    def on_separate_toggled(checked: bool) -> None:
+        data = load_settings()
+        data["separate"] = bool(checked)
+        save_settings(data)
+        logbox.append("已开启人声分离：先分离人声，再用人声轨与混音各转一次谱"
+                      if checked else "已关闭人声分离：直接对原始混音转谱")
+        refresh_separate_state()
+
+    sep_check.toggled.connect(on_separate_toggled)
+
     cache_row = QHBoxLayout()
     cache_row.setSpacing(10)
     cache_row.addWidget(QLabel("分析缓存"))
@@ -1159,10 +1244,12 @@ def main() -> None:
     cache_state.setWordWrap(True)
     cache_row.addWidget(cache_state, 1)
     btn_cache_cur = QPushButton("清除本曲")
+    btn_cache_cur.setObjectName("small")
     btn_cache_cur.setEnabled(False)
     btn_cache_cur.setToolTip("删除这首曲子的谱面与拍点分析结果，下次转谱会重新分析")
     cache_row.addWidget(btn_cache_cur)
     btn_cache_all = QPushButton("清除本目录")
+    btn_cache_all.setObjectName("small")
     btn_cache_all.setEnabled(False)
     btn_cache_all.setToolTip("删除该音频所在目录下所有曲子的分析缓存")
     cache_row.addWidget(btn_cache_all)
@@ -1243,7 +1330,7 @@ def main() -> None:
     logbox = QTextEdit()
     logbox.setReadOnly(True)
     # 固定高度，避免小窗口时日志框抢走内容区的垂直空间
-    logbox.setFixedHeight(92)
+    logbox.setFixedHeight(84)
     logbox.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
     logbox.setPlaceholderText("运行日志")
     outer.addWidget(logbox, 0)
@@ -1264,7 +1351,7 @@ def main() -> None:
         busy["md"] = value
         for btn in model_btns.values():
             btn.setEnabled(not value)
-        all_ready = all(model_ready.values())
+        all_ready = all(model_ready[key] for key in REQUIRED_MODELS)
         btn_md.setEnabled(not value and not all_ready)
         btn_md_cancel.setEnabled(value)
         btn_md_next.setEnabled(not value and all_ready)
@@ -1290,7 +1377,7 @@ def main() -> None:
                 btn.setText("下载")
             btn.setEnabled(not busy["md"])
 
-        all_ready = all(model_ready.values())
+        all_ready = all(model_ready[key] for key in REQUIRED_MODELS)
         btn_md_next.setEnabled(all_ready and not busy["md"])
         btn_md.setEnabled(not all_ready and not busy["md"])
         if busy["md"]:
@@ -1299,15 +1386,17 @@ def main() -> None:
             md_bar.setRange(0, 100)
             md_bar.setValue(100)
             md_state.setStyleSheet(f"color: {ACCENT};")
-            md_state.setText("两个模型均已就绪，点击下一步继续")
+            optional = "人声分离模型已就绪" if model_ready["separate"] else "人声分离模型未下载（可选）"
+            md_state.setText(f"转谱模型均已就绪，点击下一步继续 · {optional}")
         else:
-            done = sum(1 for k in MODEL_KEYS if model_ready[k])
+            done = sum(1 for k in REQUIRED_MODELS if model_ready[k])
             md_bar.setRange(0, 100)
-            md_bar.setValue(int(100 * done / len(MODEL_KEYS)))
+            md_bar.setValue(int(100 * done / len(REQUIRED_MODELS)))
             md_state.setStyleSheet(f"color: {MUTED};")
-            missing = [MODEL_LABELS[k] for k in MODEL_KEYS if not model_ready[k]]
-            prefix = f"已完成 {done}/{len(MODEL_KEYS)} · " if done else ""
+            missing = [MODEL_LABELS[k] for k in REQUIRED_MODELS if not model_ready[k]]
+            prefix = f"已完成 {done}/{len(REQUIRED_MODELS)} · " if done else ""
             md_state.setText(prefix + "尚未下载：" + "、".join(missing))
+        refresh_separate_state()
 
     def set_tx_busy(value: bool) -> None:
         busy["tx"] = value
@@ -1476,8 +1565,13 @@ def main() -> None:
         threading.Thread(target=target, daemon=True).start()
 
     def on_download_models() -> None:
-        missing = [key for key in MODEL_KEYS if not model_ready[key]]
-        start_download(missing or list(MODEL_KEYS))
+        missing = [key for key in REQUIRED_MODELS if not model_ready[key]]
+        if missing:
+            start_download(missing)
+            return
+        # 必需模型都齐了，就补齐还没下的可选模型（人声分离）
+        optional = [key for key in MODEL_KEYS if not model_ready[key]]
+        start_download(optional or list(MODEL_KEYS))
 
     def on_download_one(key: str) -> None:
         start_download([key])
@@ -1527,7 +1621,11 @@ def main() -> None:
         audio, folder = target
         caches = _analysis_caches(audio.parent)
         if folder.is_dir():
-            cache_state.setText(f"已缓存 {_human_size(_dir_size(folder))} · 再次转谱会跳过音频分析")
+            mode = "人声分离" if _cache_separate(folder) else "直接转谱"
+            text = f"已缓存 {_human_size(_dir_size(folder))} · {mode} · 再次转谱会跳过音频分析"
+            if _cache_separate(folder) != sep_check.isChecked():
+                text += "（与当前设置不一致，转谱会重新分析）"
+            cache_state.setText(text)
             cache_state.setToolTip(str(folder))
         else:
             extra = len([item for item in caches if item.name != folder.name])
@@ -1622,8 +1720,11 @@ def main() -> None:
         set_tx_busy(True)
         goto(3)
 
+        separate = sep_check.isChecked()
+
         def target() -> None:
-            result = transcribe(audio, bpm, meter, output, analysis_dir, env, emit, cancel)
+            result = transcribe(audio, bpm, meter, output, analysis_dir, env, emit, cancel,
+                                separate=separate)
             if result is not None:
                 last_output.append(result)
                 emit("done", str(result), None)
@@ -1657,6 +1758,7 @@ def main() -> None:
     drop.dropped.connect(use_audio)
     audio_edit.editingFinished.connect(refresh_cache_state)
     btn_out.clicked.connect(pick_out)
+    btn_sep_get.clicked.connect(lambda: goto(1))
     btn_cache_cur.clicked.connect(on_clear_current)
     btn_cache_all.clicked.connect(on_clear_all)
     btn_start.clicked.connect(on_start)
@@ -1669,6 +1771,7 @@ def main() -> None:
 
     btn_again.clicked.connect(back_to_audio)
     refresh_cache_state()
+    refresh_separate_state()
 
     # ---------- 首次进入：自动定位到该做的那一步 ----------
     def initial_check() -> None:
@@ -1696,7 +1799,7 @@ def main() -> None:
             logbox.append(f"模型状态检测失败：{exc}")
             return
         emit("md_init", "", status)
-        if all(status.get(k, False) for k in MODEL_KEYS):
+        if all(status.get(k, False) for k in REQUIRED_MODELS):
             emit("nav", 2, None)
 
     threading.Thread(target=initial_check, daemon=True).start()

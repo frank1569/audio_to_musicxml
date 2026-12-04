@@ -22,7 +22,7 @@ from typing import Callable
 
 from .paths import model_root
 
-MODEL_KEYS = ("score_analysis", "beat")
+MODEL_KEYS = ("score_analysis", "beat", "separate")
 
 SHEETSAGE2_REPO = "m-a-p/SheetSage2"
 MERT_REPO = "m-a-p/MERT-v2-FullSong"
@@ -46,6 +46,15 @@ SLOW_GRACE_SECONDS = 20.0
 SLOW_MIN_RATIO = 0.03
 BEAT_SHA256 = "8c328b45f59d8dd3dff219253ff6a8d6482be57d0133a29140e2febbf8eb8331"
 
+# 人声分离用 torchaudio 自带的 HDemucs（hybrid demucs），不需要额外 pip 依赖，
+# 只下载一份权重。魔搭镜像优先，PyTorch 官方 CDN 兜底。
+SEPARATE_URLS = (
+    "https://www.modelscope.cn/datasets/panghu01/jianpu-assistant-runtime"
+    "/resolve/master/hdemucs_high_trained.pt",
+    "https://download.pytorch.org/torchaudio/models/hdemucs_high_trained.pt",
+)
+SEPARATE_SHA256 = "a004b2790d73ffeaa535db458a1a79b539dfdbafbccc31f275d07e632ebd7816"
+
 Progress = Callable[[str, float | None], None]
 
 
@@ -61,6 +70,10 @@ def beat_file() -> Path:
     return model_root() / "BeatThis" / "model" / "final0.ckpt"
 
 
+def separate_file() -> Path:
+    return model_root() / "Demucs" / "model" / "hdemucs_high_trained.pt"
+
+
 def _complete(directory: Path) -> bool:
     return (directory / "config.json").is_file() and (directory / "model.safetensors").is_file()
 
@@ -69,6 +82,7 @@ def status() -> dict[str, bool]:
     return {
         "score_analysis": _complete(sheet_dir()) and _complete(mert_dir()),
         "beat": beat_file().is_file(),
+        "separate": separate_file().is_file(),
     }
 
 
@@ -432,13 +446,17 @@ BEAT_CHUNKS = 6
 BEAT_MIN_PARALLEL = 8 * 1024 * 1024
 
 
-def _beat_caption(got: int, total: int | None, speed: float) -> str:
+def _asset_caption(label: str, got: int, total: int | None, speed: float) -> str:
     if total:
         return (
-            f"正在下载节拍分析模型  {_fmt_bytes(got)} / {_fmt_bytes(total)}"
+            f"{label}  {_fmt_bytes(got)} / {_fmt_bytes(total)}"
             f" · {_fmt_bytes(speed)}/s"
         )
-    return f"正在下载节拍分析模型  {_fmt_bytes(got)} · {_fmt_bytes(speed)}/s"
+    return f"{label}  {_fmt_bytes(got)} · {_fmt_bytes(speed)}/s"
+
+
+def _beat_caption(got: int, total: int | None, speed: float) -> str:
+    return _asset_caption("正在下载节拍分析模型", got, total, speed)
 
 
 def _probe(url: str, opener) -> tuple[int | None, bool]:
@@ -501,7 +519,7 @@ def _download_chunk(url: str, opener, part: Path, start: int, end: int,
 
 
 def _fetch_beat_parallel(url: str, opener, target: Path, size: int,
-                         progress: Progress) -> None:
+                         progress: Progress, caption=_beat_caption) -> None:
     """多连接分片下载；每个分片单独落盘，中断后可接着下。"""
     chunk = size // BEAT_CHUNKS
     ranges: list[tuple[int, int]] = []
@@ -533,7 +551,7 @@ def _fetch_beat_parallel(url: str, opener, target: Path, size: int,
             instant = (got - last) / gap if gap > 0.3 and got >= last else 0.0
             last, last_time = got, now
             smooth = instant if smooth == 0 else smooth * 0.65 + instant * 0.35
-            emit_progress(progress, _beat_caption(got, size, smooth),
+            emit_progress(progress, caption(got, size, smooth),
                           min(0.99, got / size) if size else None)
             if size and now - started > SLOW_GRACE_SECONDS and got < size * SLOW_MIN_RATIO:
                 abort.set()
@@ -581,7 +599,8 @@ def _fetch_beat_parallel(url: str, opener, target: Path, size: int,
         raise RuntimeError("合并后大小不符")
 
 
-def _fetch_beat_single(url: str, opener, target: Path, progress: Progress) -> None:
+def _fetch_beat_single(url: str, opener, target: Path, progress: Progress,
+                       caption=_beat_caption) -> None:
     partial = target.with_name(target.name + ".part")
     expected: int | None = None
     received = 0
@@ -602,18 +621,19 @@ def _fetch_beat_single(url: str, opener, target: Path, progress: Progress) -> No
                     raise RuntimeError("下载源速度过慢")
                 emit_progress(
                     progress,
-                    _beat_caption(received, expected, received / elapsed),
+                    caption(received, expected, received / elapsed),
                     min(0.99, received / expected) if expected else None,
                 )
 
 
-def _fetch_beat(url: str, target: Path, progress: Progress) -> None:
+def _fetch_beat(url: str, target: Path, progress: Progress,
+                caption=_beat_caption, checksum: str = BEAT_SHA256) -> None:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     partial = target.with_name(target.name + ".part")
     size, ranged = _probe(url, opener)
     if size and ranged and size > BEAT_MIN_PARALLEL:
         try:
-            _fetch_beat_parallel(url, opener, target, size, progress)
+            _fetch_beat_parallel(url, opener, target, size, progress, caption)
         except Exception:
             # 分片失败时清掉残片，退回单连接重下，避免拼出坏文件
             for index in range(BEAT_CHUNKS):
@@ -621,11 +641,11 @@ def _fetch_beat(url: str, target: Path, progress: Progress) -> None:
             partial.unlink(missing_ok=True)
             raise
     else:
-        _fetch_beat_single(url, opener, target, progress)
+        _fetch_beat_single(url, opener, target, progress, caption)
 
     if not partial.is_file():
         raise RuntimeError("下载未产生文件")
-    if _sha256_file(partial) != BEAT_SHA256:
+    if _sha256_file(partial) != checksum:
         partial.unlink(missing_ok=True)
         raise RuntimeError("校验失败")
     partial.replace(target)
@@ -647,6 +667,24 @@ def download_beat(progress: Progress) -> None:
     raise RuntimeError("节拍分析模型下载失败（" + "；".join(failures) + "）")
 
 
+def download_separate(progress: Progress) -> None:
+    target = separate_file()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    emit_progress(progress, "正在下载人声分离模型", 0.0)
+    caption = lambda got, total, speed: _asset_caption(  # noqa: E731
+        "正在下载人声分离模型", got, total, speed)
+    failures: list[str] = []
+    for url in SEPARATE_URLS:
+        try:
+            _fetch_beat(url, target, progress, caption=caption, checksum=SEPARATE_SHA256)
+            emit_progress(progress, "人声分离模型已就绪", 1.0)
+            return
+        except Exception as exc:  # noqa: BLE001
+            failures.append(f"{url.split('/')[2]}: {exc}")
+            emit_progress(progress, "下载源不可用，正在切换备用源…", 0.0)
+    raise RuntimeError("人声分离模型下载失败（" + "；".join(failures) + "）")
+
+
 def download(keys: list[str], progress: Progress | None = None) -> None:
     report = progress or (lambda _stage, _ratio: None)
     for key in keys:
@@ -658,6 +696,8 @@ def download(keys: list[str], progress: Progress | None = None) -> None:
                 download_score(report)
             elif key == "beat":
                 download_beat(report)
+            elif key == "separate":
+                download_separate(report)
             emit_progress(report, f"{key} 完成", 1.0)
 
 
