@@ -170,6 +170,33 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _analysis_cache_dir(audio: Path) -> Path:
+    """与转谱流程一致：音频同目录下的隐藏目录，存放谱面与拍点分析结果。"""
+    return audio.parent / f".{audio.stem}-raw-analysis"
+
+
+def _analysis_caches(parent: Path) -> list[Path]:
+    """列出某目录下所有曲子的分析缓存目录（.xxx-raw-analysis）。"""
+    try:
+        return sorted(
+            item for item in parent.iterdir()
+            if item.is_dir() and item.name.startswith(".") and item.name.endswith("-raw-analysis")
+        )
+    except OSError:
+        return []
+
+
+def _dir_size(path: Path) -> int:
+    total = 0
+    for item in path.rglob("*"):
+        try:
+            if item.is_file():
+                total += item.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
 def _stream_to_part(url: str, part: Path, offset: int, expect: int | None,
                     emit, cancel: threading.Event) -> None:
     """把 url 从 offset 起写进 part 文件，期间回流进度。"""
@@ -1106,6 +1133,26 @@ def main() -> None:
 
     thread_combo.currentIndexChanged.connect(on_threads_changed)
 
+    cache_card = QFrame()
+    cache_card.setObjectName("card")
+    cc = QHBoxLayout(cache_card)
+    cc.setContentsMargins(18, 14, 18, 14)
+    cc.setSpacing(10)
+    cc.addWidget(QLabel("分析缓存"))
+    cache_state = QLabel("选择音频后可查看该曲的分析缓存")
+    cache_state.setObjectName("sub")
+    cache_state.setWordWrap(True)
+    cc.addWidget(cache_state, 1)
+    btn_cache_cur = QPushButton("清除本曲")
+    btn_cache_cur.setEnabled(False)
+    btn_cache_cur.setToolTip("删除这首曲子的谱面与拍点分析结果，下次转谱会重新分析")
+    cc.addWidget(btn_cache_cur)
+    btn_cache_all = QPushButton("清除本目录")
+    btn_cache_all.setEnabled(False)
+    btn_cache_all.setToolTip("删除该音频所在目录下所有曲子的分析缓存")
+    cc.addWidget(btn_cache_all)
+    al.addWidget(cache_card)
+
     btn_start = QPushButton("开始转谱")
     btn_start.setObjectName("primary")
     start_row = QHBoxLayout()
@@ -1245,8 +1292,12 @@ def main() -> None:
         if value:
             ex_bar.setRange(0, 0)
             ex_bar.show()
+            # 转谱过程中分析结果正在写入，禁止此时删缓存
+            btn_cache_cur.setEnabled(False)
+            btn_cache_all.setEnabled(False)
         else:
             ex_bar.hide()
+            refresh_cache_state()
 
     # ---------- 队列消息 ----------
     def ui_message(kind: str, a, b) -> None:
@@ -1425,11 +1476,96 @@ def main() -> None:
         drop.hint.setText("已选择，可重新拖入替换")
         if not out_edit.text():
             out_edit.setText(str(Path(path).parent))
+        refresh_cache_state()
 
     def pick_out() -> None:
         path = QFileDialog.getExistingDirectory(window, "输出目录")
         if path:
             out_edit.setText(path)
+
+    # ---------- 分析缓存 ----------
+    def cache_target() -> tuple[Path, Path] | None:
+        raw = audio_edit.text().strip().strip('"')
+        if not raw:
+            return None
+        audio = Path(raw).expanduser()
+        if not audio.is_file():
+            return None
+        return audio, _analysis_cache_dir(audio)
+
+    def refresh_cache_state(*_args) -> None:
+        target = cache_target()
+        if target is None:
+            cache_state.setText("选择音频后可查看该曲的分析缓存")
+            cache_state.setToolTip("")
+            btn_cache_cur.setEnabled(False)
+            btn_cache_all.setEnabled(False)
+            return
+        audio, folder = target
+        caches = _analysis_caches(audio.parent)
+        if folder.is_dir():
+            cache_state.setText(f"已缓存 {_human_size(_dir_size(folder))} · 再次转谱会跳过音频分析")
+            cache_state.setToolTip(str(folder))
+        else:
+            extra = len([item for item in caches if item.name != folder.name])
+            suffix = f"（同目录另有 {extra} 首的缓存）" if extra else ""
+            cache_state.setText(f"本曲暂无缓存{suffix}")
+            cache_state.setToolTip("")
+        btn_cache_cur.setEnabled(folder.is_dir())
+        btn_cache_all.setEnabled(bool(caches))
+
+    def confirm_delete(dirs: list[Path], label: str) -> bool:
+        names = "\n".join(str(item) for item in dirs[:5])
+        if len(dirs) > 5:
+            names += f"\n… 共 {len(dirs)} 个目录"
+        box = QMessageBox(window)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle(BRAND)
+        box.setText(f"将删除{label}（共 {_human_size(sum(_dir_size(item) for item in dirs))}）：\n{names}")
+        box.setInformativeText("删除后再次转谱需要重新分析音频；已生成的 MusicXML 不受影响。")
+        delete_btn = box.addButton("删除", QMessageBox.DestructiveRole)
+        box.addButton("取消", QMessageBox.RejectRole)
+        box.exec()
+        return box.clickedButton() is delete_btn
+
+    def remove_caches(dirs: list[Path]) -> None:
+        failed: list[str] = []
+        removed = 0
+        for item in dirs:
+            # 只删本工具生成的 .xxx-raw-analysis，避免误伤
+            if not (item.name.startswith(".") and item.name.endswith("-raw-analysis")):
+                continue
+            try:
+                shutil.rmtree(item)
+                removed += 1
+            except OSError as exc:
+                failed.append(f"{item.name}：{exc}")
+        if failed:
+            logbox.append("部分缓存删除失败：\n" + "\n".join(failed))
+            QMessageBox.warning(window, BRAND, "部分缓存删除失败，详见日志")
+        else:
+            logbox.append(f"已清除 {removed} 首曲子的分析缓存")
+        refresh_cache_state()
+
+    def on_clear_current() -> None:
+        target = cache_target()
+        if target is None or not target[1].is_dir():
+            refresh_cache_state()
+            return
+        if confirm_delete([target[1]], "这首曲子的分析缓存"):
+            remove_caches([target[1]])
+
+    def on_clear_all() -> None:
+        target = cache_target()
+        if target is None:
+            return
+        caches = _analysis_caches(target[0].parent)
+        if not caches:
+            refresh_cache_state()
+            return
+        label = f"「{target[0].parent.name}」目录下 {len(caches)} 首曲子的分析缓存"
+        if confirm_delete(caches, label):
+            remove_caches(caches)
 
     def on_start() -> None:
         raw = audio_edit.text().strip().strip('"')
@@ -1496,11 +1632,20 @@ def main() -> None:
         _btn.clicked.connect(lambda _checked=False, k=_key: on_download_one(k))
     drop.clicked.connect(pick_audio)
     drop.dropped.connect(use_audio)
+    audio_edit.editingFinished.connect(refresh_cache_state)
     btn_out.clicked.connect(pick_out)
+    btn_cache_cur.clicked.connect(on_clear_current)
+    btn_cache_all.clicked.connect(on_clear_all)
     btn_start.clicked.connect(on_start)
     btn_cancel.clicked.connect(on_cancel)
     btn_open.clicked.connect(on_open)
-    btn_again.clicked.connect(lambda: goto(2))
+
+    def back_to_audio() -> None:
+        refresh_cache_state()
+        goto(2)
+
+    btn_again.clicked.connect(back_to_audio)
+    refresh_cache_state()
 
     # ---------- 首次进入：自动定位到该做的那一步 ----------
     def initial_check() -> None:
