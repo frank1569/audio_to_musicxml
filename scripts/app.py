@@ -696,7 +696,7 @@ def main() -> None:
     from PySide6.QtGui import (QBrush, QColor, QFont, QLinearGradient, QPainter,
                                QPainterPath, QPen)
     from PySide6.QtWidgets import (
-        QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGraphicsOpacityEffect,
+        QApplication, QComboBox, QFileDialog, QFrame, QGraphicsOpacityEffect,
         QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton,
         QScrollArea, QSizePolicy, QStackedWidget, QTextEdit, QVBoxLayout, QWidget,
     )
@@ -905,6 +905,11 @@ def main() -> None:
         QPushButton#small {{ padding: 5px 12px; font-size: 12px; background: #E4EFE9; color: {ACCENT_DARK}; }}
         QPushButton#small:hover {{ background: #D6E6DE; }}
         QPushButton#small:disabled {{ background: #F0EFE9; color: #B9B7AE; }}
+        QPushButton#toggle {{ background: #FCFBF7; border: 1px solid {LINE}; border-radius: 6px;
+                             padding: 6px 12px; color: {TEXT}; }}
+        QPushButton#toggle:hover {{ background: #F4F2EA; }}
+        QPushButton#toggle:checked {{ background: #E4EFE9; border-color: {ACCENT};
+                                     color: {ACCENT_DARK}; font-weight: bold; }}
         QTextEdit {{ background: #FBFAF5; border: 1px solid {LINE}; border-radius: 6px;
                      font-family: 'Menlo', 'Consolas', monospace; font-size: 10.5px; color: {MUTED}; }}
         QProgressBar {{ border: none; background: #E8E6DE; border-radius: 5px; height: 9px; }}
@@ -1141,7 +1146,10 @@ def main() -> None:
 
     sep_row = QHBoxLayout()
     sep_row.setSpacing(10)
-    sep_check = QCheckBox("分离人声后再转谱")
+    sep_check = QPushButton("分离人声后再转谱")
+    sep_check.setObjectName("toggle")
+    sep_check.setCheckable(True)
+    sep_check.setCursor(Qt.PointingHandCursor)
     sep_check.setToolTip(
         "先用人声分离模型把歌声从伴奏里抽出来，再分别对人声轨和原始混音各转一次谱，\n"
         "最后合并：人声被伴奏盖住时旋律更完整（间奏的乐器旋律仍从混音里补）。\n"
@@ -1211,6 +1219,7 @@ def main() -> None:
         """勾了分离但没下模型时，提示并挡住「开始转谱」。"""
         want = sep_check.isChecked()
         ready = bool(model_ready.get("separate"))
+        sep_check.setText("✓ 分离人声后再转谱" if want else "分离人声后再转谱")
         if want and not ready:
             sep_state.setText("未下载人声分离模型")
             sep_state.setStyleSheet("color: #B4453B;")
