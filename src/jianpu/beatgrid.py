@@ -319,7 +319,6 @@ def rebuild(events_path: Path, beats_path: Path, fallback_bpm: float | None = No
 
     timeline = _Timeline(bars)
     last_end = bars[-1].end
-    tail = min(0.08, period * 0.2)
 
     # 每个声部先压成单声部：重叠时截断前一个音，同起点只保留先到的那个。
     monophonic: dict[str, list[list[int]]] = {VOICE_VOCAL: [], VOICE_INSTRUMENT: []}
@@ -327,8 +326,8 @@ def rebuild(events_path: Path, beats_path: Path, fallback_bpm: float | None = No
         if start >= last_end:
             continue
         voice = VOICE_VOCAL if track == 0 else VOICE_INSTRUMENT
-        begin = timeline.position(min(last_end, start + tail))
-        finish = timeline.position(min(last_end - 1e-3, max(start + tail, end))) + 1
+        begin = timeline.position(min(last_end, start))
+        finish = timeline.position(min(last_end - 1e-3, max(start, end))) + 1
         if finish <= begin:
             finish = begin + MIN_EVENT_STEPS
         line = monophonic[voice]
