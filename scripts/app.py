@@ -675,7 +675,7 @@ def main() -> None:
     from PySide6.QtWidgets import (
         QApplication, QComboBox, QFileDialog, QFrame, QGraphicsOpacityEffect,
         QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton,
-        QSizePolicy, QStackedWidget, QTextEdit, QVBoxLayout, QWidget,
+        QScrollArea, QSizePolicy, QStackedWidget, QTextEdit, QVBoxLayout, QWidget,
     )
 
     STEPS = ("运行环境", "转谱模型", "选择音频", "导出 MusicXML")
@@ -688,8 +688,8 @@ def main() -> None:
 
         def __init__(self, parent=None) -> None:
             super().__init__(parent)
-            self.setMinimumHeight(146)
-            self.setMaximumHeight(146)
+            self.setMinimumHeight(132)
+            self.setMaximumHeight(132)
 
             lay = QVBoxLayout(self)
             lay.setContentsMargins(28, 22, 28, 22)
@@ -804,7 +804,8 @@ def main() -> None:
             super().__init__(parent)
             self.setObjectName("drop")
             self.setAcceptDrops(True)
-            self.setMinimumHeight(112)
+            self.setFixedHeight(124)
+            self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
             self.setCursor(Qt.PointingHandCursor)
             lay = QVBoxLayout(self)
             lay.setAlignment(Qt.AlignCenter)
@@ -856,8 +857,8 @@ def main() -> None:
 
     window = QWidget()
     window.setWindowTitle(BRAND)
-    window.resize(900, 748)
-    window.setMinimumSize(820, 660)
+    window.resize(960, 860)
+    window.setMinimumSize(800, 600)
     window.setStyleSheet(f"""
         QWidget {{ background: {BG}; color: {TEXT};
                   font-family: 'PingFang SC', 'Microsoft YaHei', sans-serif; font-size: 13px; }}
@@ -885,6 +886,13 @@ def main() -> None:
                      font-family: 'Menlo', 'Consolas', monospace; font-size: 10.5px; color: {MUTED}; }}
         QProgressBar {{ border: none; background: #E8E6DE; border-radius: 5px; height: 9px; }}
         QProgressBar::chunk {{ background: {ACCENT}; border-radius: 5px; }}
+        QScrollArea {{ background: transparent; border: none; }}
+        QScrollArea > QWidget > QWidget {{ background: transparent; }}
+        QScrollBar:vertical {{ background: transparent; width: 8px; margin: 2px 0; }}
+        QScrollBar::handle:vertical {{ background: #D8D5C8; border-radius: 4px; min-height: 28px; }}
+        QScrollBar::handle:vertical:hover {{ background: #C4C0B0; }}
+        QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+        QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
     """)
 
     outer = QVBoxLayout(window)
@@ -896,8 +904,10 @@ def main() -> None:
     outer.addWidget(stepbar)
 
     stack = QStackedWidget()
-    stack.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
-    outer.addWidget(stack, 0)
+    # 页面内容可能比窗口高（第 3 步卡片较多），让 stack 占据剩余空间，
+    # 每页自身放在滚动区里，小屏时不挤压、不遮挡。
+    stack.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
+    outer.addWidget(stack, 1)
 
     sig = Signals()
     q: queue.Queue[tuple] = queue.Queue()
@@ -1051,7 +1061,7 @@ def main() -> None:
     au_page = QWidget()
     al = QVBoxLayout(au_page)
     al.setContentsMargins(0, 4, 0, 0)
-    al.setSpacing(10)
+    al.setSpacing(8)
 
     au_title = QLabel("第 3 步 · 选择音频")
     au_title.setObjectName("h2")
@@ -1101,8 +1111,10 @@ def main() -> None:
 
     perf_card = QFrame()
     perf_card.setObjectName("card")
-    pc = QHBoxLayout(perf_card)
-    pc.setContentsMargins(18, 14, 18, 14)
+    pv = QVBoxLayout(perf_card)
+    pv.setContentsMargins(18, 12, 18, 12)
+    pv.setSpacing(10)
+    pc = QHBoxLayout()
     pc.setSpacing(10)
     pc.addWidget(QLabel("解析线程"))
     thread_combo = QComboBox()
@@ -1114,7 +1126,13 @@ def main() -> None:
     thread_hint = QLabel("自动＝按物理核数；线程超过物理核反而更慢，下次转谱生效")
     thread_hint.setObjectName("sub")
     pc.addWidget(thread_hint, 1)
-    al.addWidget(perf_card)
+    pv.addLayout(pc)
+
+    divider = QFrame()
+    divider.setFrameShape(QFrame.HLine)
+    divider.setFixedHeight(1)
+    divider.setStyleSheet(f"background: {LINE}; border: none;")
+    pv.addWidget(divider)
 
     _idx = thread_combo.findData(int(load_settings().get("threads") or 0))
     if _idx >= 0:
@@ -1133,25 +1151,23 @@ def main() -> None:
 
     thread_combo.currentIndexChanged.connect(on_threads_changed)
 
-    cache_card = QFrame()
-    cache_card.setObjectName("card")
-    cc = QHBoxLayout(cache_card)
-    cc.setContentsMargins(18, 14, 18, 14)
-    cc.setSpacing(10)
-    cc.addWidget(QLabel("分析缓存"))
+    cache_row = QHBoxLayout()
+    cache_row.setSpacing(10)
+    cache_row.addWidget(QLabel("分析缓存"))
     cache_state = QLabel("选择音频后可查看该曲的分析缓存")
     cache_state.setObjectName("sub")
     cache_state.setWordWrap(True)
-    cc.addWidget(cache_state, 1)
+    cache_row.addWidget(cache_state, 1)
     btn_cache_cur = QPushButton("清除本曲")
     btn_cache_cur.setEnabled(False)
     btn_cache_cur.setToolTip("删除这首曲子的谱面与拍点分析结果，下次转谱会重新分析")
-    cc.addWidget(btn_cache_cur)
+    cache_row.addWidget(btn_cache_cur)
     btn_cache_all = QPushButton("清除本目录")
     btn_cache_all.setEnabled(False)
     btn_cache_all.setToolTip("删除该音频所在目录下所有曲子的分析缓存")
-    cc.addWidget(btn_cache_all)
-    al.addWidget(cache_card)
+    cache_row.addWidget(btn_cache_all)
+    pv.addLayout(cache_row)
+    al.addWidget(perf_card)
 
     btn_start = QPushButton("开始转谱")
     btn_start.setObjectName("primary")
@@ -1213,17 +1229,24 @@ def main() -> None:
     el.addLayout(ex_row)
     el.addStretch(1)
 
-    stack.addWidget(rt_page)
-    stack.addWidget(md_page)
-    stack.addWidget(au_page)
-    stack.addWidget(ex_page)
+    def wrap_scroll(page: QWidget) -> QScrollArea:
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.NoFrame)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        area.setWidget(page)
+        return area
+
+    for page in (rt_page, md_page, au_page, ex_page):
+        stack.addWidget(wrap_scroll(page))
 
     logbox = QTextEdit()
     logbox.setReadOnly(True)
-    logbox.setMinimumHeight(64)
-    logbox.setMaximumHeight(140)
+    # 固定高度，避免小窗口时日志框抢走内容区的垂直空间
+    logbox.setFixedHeight(92)
+    logbox.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
     logbox.setPlaceholderText("运行日志")
-    outer.addWidget(logbox, 1)
+    outer.addWidget(logbox, 0)
 
     last_output: list[Path] = []
     busy = {"rt": False, "md": False, "tx": False}
