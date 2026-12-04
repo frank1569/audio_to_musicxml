@@ -87,7 +87,7 @@ release_windows/JianpuAssistant-Setup-x64.exe
 
 1. 第 1 步点「下载并安装运行环境」→ 解压到 `%LOCALAPPDATA%\JianpuAssistant\runtime`。
 2. 第 2 步分别下载谱面分析模型（SheetSage2 + MERT）与节拍模型（Beat This!）。
-3. 第 3 步选择音频，可调「解析线程」（默认按物理核数）。
+3. 第 3 步选择音频，可调「解析线程」（默认按物理核数）；「分析缓存」一栏会显示当前曲子是否已分析过，可一键清除后重新分析。
 4. 第 4 步导出 MusicXML。
 
 ## 注意事项
