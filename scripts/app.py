@@ -538,8 +538,19 @@ def stream_command(cmd: list[str], env: dict[str, str], emit, cancel: threading.
                 proc.kill()
             return None
         line = line.rstrip()
-        if line:
-            emit("log", line)
+        if not line:
+            continue
+        # 分析子进程会把阶段写成 JSON；有 stage 的当作进度文案显示，
+        # 单窗口的细碎进度（带 elapsed）仍留在日志里
+        if line.startswith("{"):
+            try:
+                payload = json.loads(line)
+            except ValueError:
+                payload = None
+            if isinstance(payload, dict) and payload.get("stage") and "elapsed" not in payload:
+                emit("status", str(payload["stage"]))
+                continue
+        emit("log", line)
     try:
         return proc.wait()
     finally:
