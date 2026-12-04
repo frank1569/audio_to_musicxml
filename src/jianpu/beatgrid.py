@@ -12,6 +12,7 @@ SheetSage2 负责音高与和弦，Beat This 负责脉冲与重拍。两者结�
 from __future__ import annotations
 
 import json
+import math
 from bisect import bisect_right
 from dataclasses import dataclass, field
 from itertools import pairwise
@@ -150,15 +151,65 @@ def _pulse_grid(beats: list[float], period: float) -> list[float]:
     return grid
 
 
-def _bar_beats(downbeats: list[float], period: float, fallback: int) -> int:
+@dataclass
+class _Grid:
+    """一种对「一拍有多长」的解释，以及它对应的小节结构。"""
+
+    period: float
+    grid: list[float]
+    bar_beats: int
+    phase: int
+    score: float
+    residual: float
+    factor: float
+
+
+def _candidate_grids(beats: list[float], downbeats: list[float]) -> list[_Grid]:
+    """在 1×、2×、0.5× 三种脉冲周期里挑出能自洽解释重拍的那个。
+
+    Beat This 的拍点有时是八分音符，有时会在弱拍上多标一层细分；而谱面自带
+    的 ``Q:`` 并不可信——SheetSage2 常把一首 4/4 的慢歌记成半速（实测 116 BPM
+    的曲子写成 ``Q:1/4=58``）。早期版本直接拿 ``Q:`` 做 2:1 硬校正，遇到这种
+    半速标记就会把拍点周期拉长一倍：不只速度错，一小节还会吞掉两小节的内容。
+    这里改成让「重拍吻合度」自己投票，``Q:`` 只在分数接近时当参考。
+    """
+    base = _pulse_period(beats)
     gaps = [right - left for left, right in pairwise(downbeats) if 0.2 <= right - left <= 12.0]
     if not gaps:
-        return fallback
-    estimate = median(gaps) / period
-    candidate = min(BAR_BEAT_CANDIDATES, key=lambda value: abs(value - estimate))
-    if abs(candidate - estimate) <= max(0.3, 0.08 * candidate):
-        return candidate
-    return fallback
+        raise GridUnavailable("Beat This 没有可靠的重拍")
+    span = median(gaps)
+    options: list[_Grid] = []
+    for factor in (1.0, 2.0, 0.5):
+        period = base * factor
+        grid = _pulse_grid(beats, period)
+        if len(grid) < 8:
+            continue
+        estimate = span / period
+        bar_beats = min(BAR_BEAT_CANDIDATES, key=lambda value: abs(value - estimate))
+        residual = abs(bar_beats - estimate) / bar_beats
+        # 重拍间隔必须能整除成整数拍，否则说明这个周期解释不了乐句结构。
+        if residual > 0.22:
+            continue
+        phase, score = _downbeat_phase(grid, downbeats, bar_beats, period)
+        options.append(_Grid(period=period, grid=grid, bar_beats=bar_beats,
+                             phase=phase, score=score, residual=residual, factor=factor))
+    if not options:
+        raise GridUnavailable("拍点周期与重拍间隔无法整除")
+    return options
+
+
+def _pick_grid(options: list[_Grid], fallback_bpm: float | None) -> _Grid:
+    quarter = 60.0 / fallback_bpm if fallback_bpm else None
+
+    def rank(option: _Grid) -> tuple:
+        # 分数只按 0.1 粒度比较：0.98 与 1.0 视为同一档，交给结构残差判断。
+        score_band = round(option.score, 1)
+        # 同一档里优先「重拍间隔恰好是整数拍」；再优先与谱面速度接近。
+        tempo_fit = abs(math.log2(option.period / quarter)) if quarter else 0.0
+        return (-score_band, round(option.residual, 2), round(tempo_fit, 2),
+                abs(option.bar_beats - 4))
+
+    return min(options, key=rank)
 
 
 def _near(values: list[float], target: float, tolerance: float) -> bool:
@@ -278,20 +329,15 @@ def rebuild(events_path: Path, beats_path: Path, fallback_bpm: float | None = No
         raise GridUnavailable("谱面分析没有输出可用音符")
 
     period = _pulse_period(beats)
-    # Beat This 有时把八分音符当拍点。用谱面自带速度做一次 2:1 校正，
-    # 避免整首歌被记成两倍速、一小节拆成两小节。
-    if fallback_bpm:
-        quarter = 60.0 / fallback_bpm
-        if 1.75 <= quarter / period <= 2.25:
-            period *= 2
-    grid = _pulse_grid(beats, period)
+    # 不要用谱面 Q: 直接做 2:1 校正：SheetSage2 会把 4/4 慢歌写成半速，
+    # 那样会把一小节掰成两小节。改由重拍吻合度在 1×/2×/0.5× 里择优。
+    chosen = _pick_grid(_candidate_grids(beats, downbeats), fallback_bpm)
+    period, grid = chosen.period, chosen.grid
+    beats_per_bar, phase, score = chosen.bar_beats, chosen.phase, chosen.score
     audible_end = max(end for _, end, _, _ in notes)
 
-    fallback_beats = 4
-    beats_per_bar = _bar_beats(downbeats, period, fallback_beats)
-    phase, score = _downbeat_phase(grid, downbeats, beats_per_bar, period)
-    if score < 0.3:
-        # 重拍几乎对不上网格，说明 Beat This 这一轨不可靠，交给 ABC。
+    if score < 0.5:
+        # 重拍对不上网格，说明 Beat This 这一轨不可靠，交给 ABC。
         raise GridUnavailable(f"重拍与拍点网格吻合度过低（{score:.2f}）")
 
     boundaries = _bar_boundaries(grid, phase, beats_per_bar, period, audible_end)
