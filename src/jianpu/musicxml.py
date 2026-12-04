@@ -9,6 +9,7 @@ import argparse
 import re
 import sys
 import xml.etree.ElementTree as ET
+from bisect import bisect_right
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -63,7 +64,8 @@ class Note:
 @dataclass
 class Measure:
     events: list[Note] = field(default_factory=list)
-    chords: list[str] = field(default_factory=list)
+    # 和弦标记：(相对小节起点的时值偏移, 和弦符号)。偏移量单位与 note.duration 相同。
+    chords: list[tuple[int, str]] = field(default_factory=list)
     time_beats: int = 4
     time_type: int = 4
     rehearsal: str | None = None
@@ -187,7 +189,7 @@ def parse_abc(path: Path) -> tuple[dict[str, list[Measure]], dict[str, str], int
             section = None
             for token in tokens:
                 if token.startswith('"'):
-                    measure.chords.append(token[1:-1])
+                    measure.chords.append((0, token[1:-1]))
                 elif token.startswith("Z"):
                     measure.events.extend(
                         Note(None, 0, 0, 0, full_measure_rest=True)
@@ -222,6 +224,24 @@ def _write_type(note_el: ET.Element, duration: int, unit_denom: int) -> None:
     ET.SubElement(note_el, "type").text = note_type
     for _ in range(dots):
         ET.SubElement(note_el, "dot")
+
+
+def _write_harmony(measure: ET.Element, symbol: str) -> None:
+    root, alter, kind, bass = parse_chord(symbol)
+    direction = ET.SubElement(measure, "direction", placement="above")
+    harmony = ET.SubElement(ET.SubElement(direction, "direction-type"), "harmony")
+    root_node = ET.SubElement(harmony, "root")
+    ET.SubElement(root_node, "root-step").text = root
+    if alter:
+        ET.SubElement(root_node, "root-alter").text = str(alter)
+    ET.SubElement(harmony, "kind", text=symbol).text = kind
+    if bass:
+        bass_node = ET.SubElement(harmony, "bass")
+        ET.SubElement(bass_node, "bass-step").text = bass[0]
+        if len(bass) > 1 and bass[1] == "#":
+            ET.SubElement(bass_node, "bass-alter").text = "1"
+        elif len(bass) > 1 and bass[1] == "b":
+            ET.SubElement(bass_node, "bass-alter").text = "-1"
 
 
 def build(voices: dict[str, list[Measure]], names: dict[str, str],
@@ -294,26 +314,24 @@ def build(voices: dict[str, list[Measure]], names: dict[str, str],
                 ET.SubElement(ET.SubElement(direction, "direction-type"), "rehearsal").text = measure.rehearsal
 
             if voice == chord_target:
-                vocal_measures = voices.get("Vocal", [])
-                chords = vocal_measures[measure_index].chords if measure_index < len(vocal_measures) else []
-                for chord in chords:
-                    root, alter, kind, bass = parse_chord(chord)
-                    direction = ET.SubElement(node, "direction", placement="above")
-                    harmony = ET.SubElement(ET.SubElement(direction, "direction-type"), "harmony")
-                    root_node = ET.SubElement(harmony, "root")
-                    ET.SubElement(root_node, "root-step").text = root
-                    if alter:
-                        ET.SubElement(root_node, "root-alter").text = str(alter)
-                    ET.SubElement(harmony, "kind", text=chord).text = kind
-                    if bass:
-                        bass_node = ET.SubElement(harmony, "bass")
-                        ET.SubElement(bass_node, "bass-step").text = bass[0]
-                        if len(bass) > 1 and bass[1] == "#":
-                            ET.SubElement(bass_node, "bass-alter").text = "1"
-                        elif len(bass) > 1 and bass[1] == "b":
-                            ET.SubElement(bass_node, "bass-alter").text = "-1"
+                chords = list(measure.chords)
+                if not chords:
+                    # 兼容 ABC：和弦标记写在 Vocal 声部，当主旋律声部不是 Vocal
+                    # （例如纯伴奏曲）时仍沿用同一小节的和弦。
+                    vocal_measures = voices.get("Vocal", [])
+                    if measure_index < len(vocal_measures):
+                        chords = list(vocal_measures[measure_index].chords)
+                pending = sorted(chords)
+            else:
+                pending = []
+            target = measure.time_beats * unit_denom // max(1, measure.time_type)
+            cursor = 0
+            chord_index = 0
 
             for event in measure.events:
+                while chord_index < len(pending) and pending[chord_index][0] <= cursor:
+                    _write_harmony(node, pending[chord_index][1])
+                    chord_index += 1
                 note = ET.SubElement(node, "note")
                 if event.pitch is None:
                     ET.SubElement(note, "rest", {"measure": "yes"} if event.full_measure_rest else {})
@@ -321,6 +339,7 @@ def build(voices: dict[str, list[Measure]], names: dict[str, str],
                         ET.SubElement(note, "duration").text = str(
                             measure.time_beats * unit_denom // max(1, measure.time_type)
                         )
+                        cursor += target
                         continue
                 else:
                     pitch = ET.SubElement(note, "pitch")
@@ -341,38 +360,124 @@ def build(voices: dict[str, list[Measure]], names: dict[str, str],
                         ET.SubElement(notations, "tied", type="stop")
                     if event.tie_next:
                         ET.SubElement(notations, "tied", type="start")
+                cursor += event.duration
+
+            while chord_index < len(pending):
+                _write_harmony(node, pending[chord_index][1])
+                chord_index += 1
 
             # 模型偶尔会写出没填满的小节（弱起、气口处）。补一个尾部休止，
             # 否则该小节的音值短于拍号，导入后小节线会错位。
-            target = measure.time_beats * unit_denom // max(1, measure.time_type)
             filled = sum(target if event.full_measure_rest else event.duration
                          for event in measure.events)
-            if 0 < filled < target:
+            if filled < target:
                 note = ET.SubElement(node, "note")
-                ET.SubElement(note, "rest")
+                if filled == 0:
+                    ET.SubElement(note, "rest", {"measure": "yes"})
+                else:
+                    ET.SubElement(note, "rest")
                 ET.SubElement(note, "duration").text = str(target - filled)
                 _write_type(note, target - filled, unit_denom)
     return score
 
 
+
 AUTO = "自动"
+
+VOICE_NAMES = {
+    "Vocal": ("Vocal Melody", "Vocal"),
+    "Ins": ("Ins Melody", "Inst."),
+}
+
+
+def from_beatgrid(events: Path, beats: Path,
+                  fallback_bpm: float | None) -> tuple[dict[str, list[Measure]], dict[str, str], int, int, int]:
+    """按 Beat This 的拍点网格重建小节，返回与 parse_abc 相同的结构。"""
+    from .beatgrid import (STEPS_PER_QUARTER, rebuild, midi_to_pitch,
+                           split_duration)
+
+    rebuilt = rebuild(events, beats, fallback_bpm)
+    fifths = key_fifths(rebuilt.key)
+    unit_denom = 16
+    starts = [bar.start_step for bar in rebuilt.bars]
+
+    def bar_index(step: int) -> int:
+        index = bisect_right(starts, step) - 1
+        return max(0, min(len(rebuilt.bars) - 1, index))
+
+    buckets: dict[str, list[list]] = {}
+    for event in rebuilt.events:
+        buckets.setdefault(event.voice, [[] for _ in rebuilt.bars])[bar_index(event.start_step)].append(event)
+
+    voices: dict[str, list[Measure]] = {}
+    names: dict[str, str] = {}
+    for voice in ("Vocal", "Ins"):
+        if voice not in buckets:
+            continue
+        long_name, short_name = VOICE_NAMES[voice]
+        names[voice] = long_name
+        names[voice + "_snm"] = short_name
+        measures: list[Measure] = []
+        for bar, items in zip(rebuilt.bars, buckets[voice]):
+            measure = Measure(time_beats=bar.beats, time_type=4, rehearsal=bar.rehearsal)
+            cursor = bar.start_step
+            for event in sorted(items, key=lambda item: item.start_step):
+                if event.start_step > cursor:
+                    for piece in split_duration(event.start_step - cursor):
+                        measure.events.append(Note(None, 0, 0, piece))
+                step, alter, octave = midi_to_pitch(event.midi, fifths)
+                measure.events.append(Note(
+                    step, alter, octave, event.steps,
+                    tie_next=event.tie_out, tie_stop=event.tie_in,
+                ))
+                cursor = event.start_step + event.steps
+            if cursor < bar.end_step:
+                for piece in split_duration(bar.end_step - cursor):
+                    measure.events.append(Note(None, 0, 0, piece))
+            measures.append(measure)
+        voices[voice] = measures
+
+    counts = {voice: sum(1 for m in ms for e in m.events if e.pitch) for voice, ms in voices.items()}
+    target = max(counts, key=counts.get) if any(counts.values()) else next(iter(voices), None)
+    if target:
+        for step, symbol in rebuilt.chords:
+            index = bar_index(step)
+            offset = step - rebuilt.bars[index].start_step
+            # 紧贴小节线右侧的和弦其实是下一小节的重拍和弦，挪过去更符合记谱习惯
+            if offset >= rebuilt.bars[index].steps - 1 and index + 1 < len(rebuilt.bars):
+                index += 1
+                offset = 0
+            voices[target][index].chords.append((offset, symbol))
+        for measures in voices.values():
+            for measure in measures:
+                measure.chords.sort()
+    return voices, names, fifths, rebuilt.tempo, unit_denom
 
 
 def convert(abc: Path, output: Path, title: str,
-            bpm: float | None = None, meter: str | None = None) -> None:
+            bpm: float | None = None, meter: str | None = None,
+            events: Path | None = None, beats: Path | None = None) -> None:
     """bpm / meter 为 None 或 "自动" 时沿用谱面自带的速度与拍号。
+
+    给了 events / beats 时优先按 Beat This 的拍点网格重建小节；网格不可用
+    （拍点太少、重拍对不上）时自动退回 ABC 自带的小节划分。
 
     注意：手动指定 meter 只会改写每小节的 <time> 标记，不会重新切分音值，
     选成与实际音值不符的拍号会让小节超长。
     """
     voices, names, fifths, tempo, unit_denom = parse_abc(abc)
+    if events and beats:
+        try:
+            voices, names, fifths, tempo, unit_denom = from_beatgrid(events, beats, tempo)
+        except Exception as exc:  # noqa: BLE001 - 任何异常都退回 ABC，不影响导出
+            print(f"拍点网格不可用，改用谱面自带小节：{exc}", file=sys.stderr, flush=True)
     if bpm:
         tempo = round(bpm)
     if meter and meter != AUTO:
-        beats, beat_type = (int(part) for part in meter.split("/"))
+        beats_per_bar, beat_type = (int(part) for part in meter.split("/"))
         for measures in voices.values():
             for measure in measures:
-                measure.time_beats = beats
+                measure.time_beats = beats_per_bar
                 measure.time_type = beat_type
     score = build(voices, names, fifths, tempo, title, unit_denom)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -392,11 +497,15 @@ def main() -> int:
     parser.add_argument("--title", default="")
     parser.add_argument("--bpm", type=float)
     parser.add_argument("--meter", choices=("2/4", "3/4", "4/4", "6/8", AUTO))
+    parser.add_argument("--events", type=Path, help="sheetsage2/events.json，配合 --beats 重建小节")
+    parser.add_argument("--beats", type=Path, help="beat_this/beat_this.json")
     args = parser.parse_args()
     try:
         title = args.title or args.abc.stem
         convert(args.abc.expanduser().resolve(), args.output.expanduser().resolve(),
-                title, args.bpm, args.meter)
+                title, args.bpm, args.meter,
+                events=args.events.expanduser().resolve() if args.events else None,
+                beats=args.beats.expanduser().resolve() if args.beats else None)
         print(f"已导出：{args.output}")
         return 0
     except Exception as exc:

@@ -572,12 +572,16 @@ def transcribe(audio: Path, bpm: float | None, meter: str, output: Path,
     if not abc.exists():
         emit("error", f"未找到谱面文件：{abc}")
         return None
+    events = analysis_dir / "sheetsage2" / "events.json"
+    beats = analysis_dir / "beat_this" / "beat_this.json"
 
     # 阶段 2：导出 MusicXML
     emit("phase", "阶段 2 / 2")
-    emit("status", "正在导出 MusicXML…")
+    emit("status", "正在按真实拍点重排小节并导出 MusicXML…")
     cmd2 = [python_exe(), "-m", "jianpu.musicxml", str(abc),
             "--output", str(output), "--title", audio.stem]
+    if events.is_file() and beats.is_file():
+        cmd2.extend(["--events", str(events), "--beats", str(beats)])
     if bpm is not None:
         cmd2.extend(["--bpm", str(bpm)])
     if meter and meter != "自动":
