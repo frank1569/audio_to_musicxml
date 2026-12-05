@@ -4,7 +4,7 @@
 
 ## 使用
 
-1. 打开 `简谱助手.dmg`，把「简谱助手」拖进「应用程序」。
+1. 打开 `简谱助手.dmg`，安装窗口里把「简谱助手」图标拖到右边的「应用程序」文件夹，之后从「应用程序」或启动台打开即可。
 2. 启动后界面按四步引导推进，顶部步骤条显示当前进度：
 
    | 步骤 | 内容 | 说明 |
@@ -21,6 +21,7 @@
 7. 小节线由**节拍分析模型的真实重拍**决定：谱面分析负责音高与和弦，节拍分析给出脉冲与重拍，两者合成后小节线落在实际重拍上。所以弱起、渐慢、中途变拍号都能跟上，不会像只看谱面时那样越到后面偏得越多。节拍结果不可用时会自动退回谱面自带的小节划分。
 8. 第 3 步可以勾选「分离人声后再转谱」：先用分离模型把歌声从伴奏里抽出来，再分别对**人声轨**和**原始混音**各转一次谱并合并——旋律以人声轨为准，人声轨没有音的空档（前奏、间奏）才用混音补，和弦始终取混音。人声被伴奏盖住时旋律会明显更完整，代价是要额外下载约 334 MB 的人声分离模型，且整体耗时大约翻一倍，所以默认关闭。
 9. 第 3 步的「分析缓存」显示当前曲子是否已有分析结果。转谱会在音频同目录生成隐藏目录 `.{文件名}-raw-analysis`，再次转同一首时直接复用，所以很快。想强制重新分析（比如换了解析线程、怀疑结果不对）就点「清除本曲」；「清除本目录」会删掉该音频所在目录下所有曲子的缓存。只删分析缓存，已导出的 MusicXML 不受影响。
+10. 第 4 步转谱时显示百分比进度与「还需约 X 分 X 秒」。进度按各阶段（分离 / 两次转谱 / 拍点）的预计耗时加权，已完成的阶段会用真实耗时校准后续预估，所以第二个转谱阶段开始后剩余时间会明显更准。
 
 安装包本体约 38 MB；运行环境与模型存放在 `~/Library/Application Support/JianpuAssistant/`，下载一次后可离线使用，卸载时删除该目录即可清理全部数据。
 
@@ -41,18 +42,20 @@
 ```bash
 # 一次性准备构建环境
 python3 -m venv .buildenv
-.buildenv/bin/pip install pyinstaller PySide6-Essentials
+.buildenv/bin/pip install pyinstaller PySide6-Essentials dmgbuild==1.6.7
 
 # 生成/更新运行时下载清单（上传归档后执行）
 .buildenv/bin/python packaging/make_manifest.py \
   --archive resources/runtime.tar.gz --platform macos \
   --url https://www.modelscope.cn/datasets/panghu01/jianpu-assistant-runtime/resolve/master/runtime-macos.tar.gz
 
-# 打包 + 生成 DMG
+# 打包 + 生成 DMG（图标与安装窗口背景会自动重新生成）
 ./packaging/build_mac.sh
 ```
 
 产物在 `dist_lite/`：`简谱助手.app` 与 `简谱助手.dmg`。
+
+图标源文件是 `resources/icon.svg`（简谱数字 1 2 3 + 减时线 + 高音点），改完运行 `packaging/make_icon.py` 生成 `icon.icns` / `icon.ico` / `icon.png`；安装窗口的背景与布局在 `packaging/make_dmg_background.py` 与 `packaging/dmg_settings.py`。`dmgbuild` 用 1.6.x：2.0 依赖 macOS 13 才有的 `diskutil image`，在 macOS 12 上会失败。
 
 打包后自检（不打开界面，直接输出运行环境与模型状态；加 `JIANPU_SELFTEST_PREPARE=1` 会真实走一遍下载安装）：
 

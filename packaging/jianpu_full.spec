@@ -10,6 +10,7 @@ a = Analysis(
     datas=[
         (os.path.join(APP_ROOT, "src", "jianpu"), "src/jianpu"),
         (os.path.join(APP_ROOT, "resources", "runtime.tar.gz"), "."),
+        (os.path.join(APP_ROOT, "resources", "icon.png"), "."),
     ],
     hiddenimports=[
         "jianpu",
@@ -36,5 +37,6 @@ coll = COLLECT(exe, a.binaries, a.zipfiles, a.datas, name="简谱助手")
 app = BUNDLE(
     coll,
     name="简谱助手.app",
+    icon=os.path.join(APP_ROOT, "resources", "icon.icns"),
     bundle_identifier="com.jianpu.transcriber",
 )

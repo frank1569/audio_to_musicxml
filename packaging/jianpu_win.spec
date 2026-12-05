@@ -16,6 +16,14 @@ manifest = os.path.join(APP_ROOT, "resources", "runtime_manifest.json")
 if os.path.isfile(manifest):
     datas.append((manifest, "."))
 
+window_icon = os.path.join(APP_ROOT, "resources", "icon.png")
+if os.path.isfile(window_icon):
+    datas.append((window_icon, "."))
+
+exe_icon = os.path.join(APP_ROOT, "resources", "icon.ico")
+if not os.path.isfile(exe_icon):
+    exe_icon = None
+
 QT_EXCLUDES = [
     "PySide6.QtQml", "PySide6.QtQuick", "PySide6.QtQuickWidgets",
     "PySide6.QtQuickControls2", "PySide6.QtVirtualKeyboard",
@@ -56,6 +64,6 @@ a = Analysis(
 pyz = PYZ(a.pure)
 exe = EXE(
     pyz, a.scripts, [], exclude_binaries=True,
-    name="JianpuAssistant", console=False,
+    name="JianpuAssistant", icon=exe_icon, console=False,
 )
 coll = COLLECT(exe, a.binaries, a.zipfiles, a.datas, name="JianpuAssistant")

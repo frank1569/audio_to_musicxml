@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- 简谱助手应用图标：深绿底 + 简谱数字 1 2 3（带下划线与高音点），两侧加小节线 -->
+  <defs>
+    <linearGradient id="bg" x1="0.08" y1="0" x2="0.72" y2="1">
+      <stop offset="0" stop-color="#4E8B74"/>
+      <stop offset="0.46" stop-color="#35604F"/>
+      <stop offset="1" stop-color="#17302A"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.42" r="0.55">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ink" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#F7EAD1"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="76" y="76" width="872" height="872" rx="196" fill="url(#bg)"/>
+  <rect x="76" y="76" width="872" height="872" rx="196" fill="url(#glow)"/>
+  <rect x="78.5" y="78.5" width="867" height="867" rx="194" fill="none"
+        stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="3"/>
+
+  <!-- 小节线 -->
+  <rect x="196" y="392" width="13" height="330" rx="6" fill="#FFFFFF" fill-opacity="0.30"/>
+  <rect x="815" y="392" width="13" height="330" rx="6" fill="#FFFFFF" fill-opacity="0.30"/>
+
+  <!-- 简谱数字 -->
+  <g font-family="Helvetica Neue" font-weight="bold"
+     font-size="262" fill="url(#ink)" text-anchor="middle">
+    <text x="318" y="620">1</text>
+    <text x="512" y="620">2</text>
+    <text x="706" y="620">3</text>
+  </g>
+
+  <!-- 减时线（下划线） -->
+  <g fill="#F7EAD1" fill-opacity="0.72">
+    <rect x="256" y="676" width="124" height="20" rx="10"/>
+    <rect x="450" y="676" width="124" height="20" rx="10"/>
+    <rect x="644" y="676" width="124" height="20" rx="10"/>
+  </g>
+
+  <!-- 高音点 -->
+  <circle cx="318" cy="368" r="19" fill="#F2B441"/>
+</svg>

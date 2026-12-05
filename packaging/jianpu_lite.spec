@@ -18,6 +18,15 @@ manifest = os.path.join(APP_ROOT, "resources", "runtime_manifest.json")
 if os.path.isfile(manifest):
     datas.append((manifest, "."))
 
+# 窗口/任务栏图标兜底（macOS 与 Windows 的主图标由 icns / ico 提供）
+window_icon = os.path.join(APP_ROOT, "resources", "icon.png")
+if os.path.isfile(window_icon):
+    datas.append((window_icon, "."))
+
+app_icon = os.path.join(APP_ROOT, "resources", "icon.icns")
+if not os.path.isfile(app_icon):
+    app_icon = None
+
 # 运行期只用到 Core / Gui / Widgets，其余 Qt 模块排除掉可省几十 MB
 QT_EXCLUDES = [
     "PySide6.QtQml", "PySide6.QtQuick", "PySide6.QtQuickWidgets",
@@ -65,6 +74,7 @@ coll = COLLECT(exe, a.binaries, a.zipfiles, a.datas, name="简谱助手")
 app = BUNDLE(
     coll,
     name="简谱助手.app",
+    icon=app_icon,
     bundle_identifier="com.jianpu.transcriber",
     info_plist={
         "NSHighResolutionCapable": True,

@@ -170,6 +170,18 @@ def _human_size(num: float) -> str:
     return f"{num:.1f} GB"
 
 
+def _fmt_eta(seconds: float) -> str:
+    """把秒数说成人话：45 秒 / 6 分 20 秒 / 1 小时 05 分。"""
+    total = max(0, int(round(seconds)))
+    if total < 60:
+        return f"{total} 秒"
+    minutes, sec = divmod(total, 60)
+    if minutes < 60:
+        return f"{minutes} 分 {sec:02d} 秒"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} 小时 {minutes:02d} 分"
+
+
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as fh:
@@ -548,7 +560,11 @@ def stream_command(cmd: list[str], env: dict[str, str], emit, cancel: threading.
             except ValueError:
                 payload = None
             if isinstance(payload, dict) and payload.get("stage") and "elapsed" not in payload:
-                emit("status", str(payload["stage"]))
+                overall = payload.get("overall")
+                if isinstance(overall, (int, float)):
+                    emit("tx_progress", str(payload["stage"]), float(overall))
+                else:
+                    emit("status", str(payload["stage"]))
                 continue
         emit("log", line)
     try:
@@ -893,6 +909,14 @@ def main() -> None:
     window.setWindowTitle(BRAND)
     window.resize(960, 900)
     window.setMinimumSize(800, 600)
+
+    # 窗口图标：macOS/Windows 的包图标由 icns/ico 决定，这里给未打包运行与任务栏兜底
+    icon_file = resource_root() / "icon.png"
+    if icon_file.is_file():
+        from PySide6.QtGui import QIcon
+
+        app.setWindowIcon(QIcon(str(icon_file)))
+        window.setWindowIcon(QIcon(str(icon_file)))
     window.setStyleSheet(f"""
         QWidget {{ background: {BG}; color: {TEXT};
                   font-family: 'PingFang SC', 'Microsoft YaHei', sans-serif; font-size: 13px; }}
@@ -1302,9 +1326,19 @@ def main() -> None:
     el.addWidget(ex_status)
     ex_bar = QProgressBar()
     ex_bar.setTextVisible(False)
-    ex_bar.setRange(0, 0)
+    ex_bar.setRange(0, 100)
+    ex_bar.setValue(0)
     ex_bar.hide()
-    el.addWidget(ex_bar)
+    ex_pct = QLabel("")
+    ex_pct.setObjectName("sub")
+    ex_pct.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+    ex_pct.setMinimumWidth(168)
+    ex_pct.hide()
+    bar_row = QHBoxLayout()
+    bar_row.setSpacing(10)
+    bar_row.addWidget(ex_bar, 1)
+    bar_row.addWidget(ex_pct, 0)
+    el.addLayout(bar_row)
 
     ex_card = QFrame()
     ex_card.setObjectName("card")
@@ -1357,6 +1391,8 @@ def main() -> None:
 
     last_output: list[Path] = []
     busy = {"rt": False, "md": False, "tx": False}
+    # 转谱计时：t0 用来算速度，eta 做平滑，避免数字来回跳
+    clock: dict[str, float | None] = {"t0": None, "eta": None}
 
     def set_rt_busy(value: bool) -> None:
         busy["rt"] = value
@@ -1422,13 +1458,17 @@ def main() -> None:
         busy["tx"] = value
         btn_cancel.setEnabled(value)
         if value:
-            ex_bar.setRange(0, 0)
+            ex_bar.setRange(0, 100)
+            ex_bar.setValue(0)
             ex_bar.show()
+            ex_pct.setText("估算剩余时间…")
+            ex_pct.show()
             # 转谱过程中分析结果正在写入，禁止此时删缓存
             btn_cache_cur.setEnabled(False)
             btn_cache_all.setEnabled(False)
         else:
             ex_bar.hide()
+            ex_pct.hide()
             refresh_cache_state()
 
     # ---------- 队列消息 ----------
@@ -1489,6 +1529,29 @@ def main() -> None:
             md_state.setText("已取消，可重新下载（支持断点续传）")
         elif kind == "phase":
             ex_phase.setText(str(a))
+            if str(a).startswith("阶段 2"):
+                ex_bar.setValue(max(ex_bar.value(), 97))
+                ex_pct.setText("收尾中…")
+        elif kind == "tx_progress":
+            ratio = max(0.0, min(1.0, float(b or 0.0)))
+            ex_status.setStyleSheet(f"color: {ACCENT};")
+            ex_status.setText(str(a))
+            ex_bar.setRange(0, 100)
+            ex_bar.setValue(int(round(ratio * 100)))
+            start = clock.get("t0")
+            if not start:
+                ex_pct.setText(f"{int(round(ratio * 100))}% · 估算剩余时间…")
+                return
+            elapsed = time.monotonic() - float(start)
+            if ratio >= 0.02:
+                eta = elapsed * (1.0 - ratio) / ratio
+                previous = clock.get("eta")
+                if previous:
+                    eta = float(previous) * 0.6 + eta * 0.4
+                clock["eta"] = eta
+                ex_pct.setText(f"{int(round(ratio * 100))}% · 还需约 {_fmt_eta(eta)}")
+            else:
+                ex_pct.setText(f"{int(round(ratio * 100))}% · 估算剩余时间…")
         elif kind == "status":
             ex_status.setStyleSheet(f"color: {ACCENT};")
             ex_status.setText(str(a))
@@ -1737,6 +1800,8 @@ def main() -> None:
         ex_phase.setText("阶段 1 / 2")
         ex_status.setStyleSheet(f"color: {ACCENT};")
         ex_status.setText("正在分析音频…")
+        clock["t0"] = time.monotonic()
+        clock["eta"] = None
         set_tx_busy(True)
         goto(3)
 
@@ -1837,6 +1902,17 @@ def main() -> None:
                 shot.unlink()
 
     window.show()
+
+    # 调试用：模拟转谱进度，便于截图检查进度条与剩余时间
+    if os.environ.get("JIANPU_DEMO_PROGRESS") == "1":
+        def _demo() -> None:
+            emit("phase", "阶段 1 / 2", None)
+            clock["t0"] = time.monotonic() - 210
+            clock["eta"] = None
+            set_tx_busy(True)
+            emit("tx_progress", "正在转谱（人声轨）· 开始转谱", 0.38)
+
+        QTimer.singleShot(500, _demo)
 
     # 调试用：自动开始下载，便于验证进度显示
     if os.environ.get("JIANPU_AUTOSTART") == "1":
