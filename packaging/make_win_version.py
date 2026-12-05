@@ -11,6 +11,7 @@ PyInstaller 的 ``EXE(version=...)`` 需要一个 VSVersionInfo 文本文件，
 from __future__ import annotations
 
 import re
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -58,6 +59,11 @@ def read_version() -> str:
 
 
 def main() -> int:
+    # CI 的 Windows 控制台默认是 cp1252，中文 print 会直接抛 UnicodeEncodeError
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
     version = read_version()
     parts = (version.split(".") + ["0", "0", "0"])[:3]
     try:

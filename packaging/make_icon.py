@@ -73,6 +73,11 @@ def write_ico(path: Path, blobs: list[tuple[int, bytes]]) -> None:
 
 
 def main() -> int:
+    # CI 的 Windows 控制台默认是 cp1252，中文 print 会直接抛 UnicodeEncodeError
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
     if not SVG.is_file():
         print(f"缺少图标源文件：{SVG}", file=sys.stderr)
         return 1

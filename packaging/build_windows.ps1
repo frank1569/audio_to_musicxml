@@ -8,6 +8,8 @@ param(
 
 $ErrorActionPreference = "Stop"
 $env:PIP_DISABLE_PIP_VERSION_CHECK = "1"
+# 脚本里的中文输出靠 UTF-8 传给父进程，否则 Windows 控制台会用 cp1252 解码
+$env:PYTHONIOENCODING = "utf-8"
 
 $root = Split-Path -Parent $PSScriptRoot
 $work = Join-Path $root "build_windows"
@@ -138,13 +140,22 @@ if (-not (Test-Path $buildPython)) {
   --index-url $PipIndex "pyinstaller" "PySide6-Essentials==6.8.3"
 
 # 图标与安装向导图：源文件改了才重画，避免每次构建都跑一遍 Qt
+$env:PYTHONIOENCODING = "utf-8"
 $iconSvg = Join-Path $resources "icon.svg"
-if ((Test-Path $iconSvg) -and
-    (-not (Test-Path (Join-Path $resources "icon.ico")) -or
-     (Get-Item $iconSvg).LastWriteTime -gt (Get-Item (Join-Path $resources "icon.ico")).LastWriteTime)) {
+$iconIco = Join-Path $resources "icon.ico"
+$needIcons = (-not (Test-Path $iconIco)) -or
+  ((Test-Path $iconSvg) -and ((Get-Item $iconSvg).LastWriteTime -gt (Get-Item $iconIco).LastWriteTime))
+if ($needIcons) {
   Write-Host "==> Regenerating icons"
   & $buildPython (Join-Path $PSScriptRoot "make_icon.py")
-  if ($LASTEXITCODE -ne 0) { throw "icon generation failed" }
+  # 图标已经提交进仓库，重画失败不影响出包，别让整条流水线挂在这
+  if ($LASTEXITCODE -ne 0) {
+    if (Test-Path $iconIco) {
+      Write-Warning "icon regeneration failed, using the committed icon.ico"
+    } else {
+      throw "icon generation failed and no icon.ico in repo"
+    }
+  }
 }
 if (-not (Test-Path (Join-Path $resources "win-wizard.bmp"))) {
   Write-Host "==> Generating installer wizard image"
