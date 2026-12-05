@@ -391,12 +391,13 @@ VOICE_NAMES = {
 
 
 def from_beatgrid(events: Path, beats: Path,
-                  fallback_bpm: float | None) -> tuple[dict[str, list[Measure]], dict[str, str], int, int, int]:
+                  fallback_bpm: float | None,
+                  merge_repeats: bool = False) -> tuple[dict[str, list[Measure]], dict[str, str], int, int, int]:
     """按 Beat This 的拍点网格重建小节，返回与 parse_abc 相同的结构。"""
     from .beatgrid import (STEPS_PER_QUARTER, rebuild, midi_to_pitch,
                            split_duration)
 
-    rebuilt = rebuild(events, beats, fallback_bpm)
+    rebuilt = rebuild(events, beats, fallback_bpm, merge_repeats)
     fifths = key_fifths(rebuilt.key)
     unit_denom = 16
     starts = [bar.start_step for bar in rebuilt.bars]
@@ -456,7 +457,8 @@ def from_beatgrid(events: Path, beats: Path,
 
 def convert(abc: Path, output: Path, title: str,
             bpm: float | None = None, meter: str | None = None,
-            events: Path | None = None, beats: Path | None = None) -> None:
+            events: Path | None = None, beats: Path | None = None,
+            merge_repeats: bool = False) -> None:
     """bpm / meter 为 None 或 "自动" 时沿用谱面自带的速度与拍号。
 
     给了 events / beats 时优先按 Beat This 的拍点网格重建小节；网格不可用
@@ -468,7 +470,8 @@ def convert(abc: Path, output: Path, title: str,
     voices, names, fifths, tempo, unit_denom = parse_abc(abc)
     if events and beats:
         try:
-            voices, names, fifths, tempo, unit_denom = from_beatgrid(events, beats, tempo)
+            voices, names, fifths, tempo, unit_denom = from_beatgrid(
+                events, beats, tempo, merge_repeats)
         except Exception as exc:  # noqa: BLE001 - 任何异常都退回 ABC，不影响导出
             print(f"拍点网格不可用，改用谱面自带小节：{exc}", file=sys.stderr, flush=True)
     if bpm:
@@ -499,13 +502,16 @@ def main() -> int:
     parser.add_argument("--meter", choices=("2/4", "3/4", "4/4", "6/8", AUTO))
     parser.add_argument("--events", type=Path, help="sheetsage2/events.json，配合 --beats 重建小节")
     parser.add_argument("--beats", type=Path, help="beat_this/beat_this.json")
+    parser.add_argument("--merge-repeats", action="store_true",
+                        help="把首尾相接的连续同音并成长音（念唱段谱面更简洁）")
     args = parser.parse_args()
     try:
         title = args.title or args.abc.stem
         convert(args.abc.expanduser().resolve(), args.output.expanduser().resolve(),
                 title, args.bpm, args.meter,
                 events=args.events.expanduser().resolve() if args.events else None,
-                beats=args.beats.expanduser().resolve() if args.beats else None)
+                beats=args.beats.expanduser().resolve() if args.beats else None,
+                merge_repeats=args.merge_repeats)
         print(f"已导出：{args.output}")
         return 0
     except Exception as exc:

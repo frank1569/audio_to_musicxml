@@ -628,7 +628,7 @@ def download_models(keys: list[str], env: dict[str, str], emit, cancel: threadin
 
 def transcribe(audio: Path, bpm: float | None, meter: str, output: Path,
                analysis_dir: Path, env: dict[str, str], emit, cancel: threading.Event,
-               separate: bool = False) -> Path | None:
+               separate: bool = False, merge_repeats: bool = False) -> Path | None:
     # 阶段 1：调用独立分析流程
     cmd1 = [python_exe(), "-m", "jianpu.pipeline", str(audio), str(analysis_dir)]
     if separate:
@@ -659,6 +659,10 @@ def transcribe(audio: Path, bpm: float | None, meter: str, output: Path,
             "--output", str(output), "--title", audio.stem]
     if events.is_file() and beats.is_file():
         cmd2.extend(["--events", str(events), "--beats", str(beats)])
+        if merge_repeats:
+            cmd2.append("--merge-repeats")
+    elif merge_repeats:
+        emit("log", "没有可用的拍点网格，同音合并这次不会生效")
     if bpm is not None:
         cmd2.extend(["--bpm", str(bpm)])
     if meter and meter != "自动":
@@ -1211,6 +1215,30 @@ def main() -> None:
     sep_divider.setStyleSheet(f"background: {LINE}; border: none;")
     pv.addWidget(sep_divider)
 
+    merge_row = QHBoxLayout()
+    merge_row.setSpacing(10)
+    merge_check = QPushButton("同音合并成长音")
+    merge_check.setObjectName("toggle")
+    merge_check.setCheckable(True)
+    merge_check.setCursor(Qt.PointingHandCursor)
+    merge_check.setToolTip(
+        "把首尾相接、音高相同的连续音符并成一个长音。\n"
+        "念唱、快速同音重复的段落会从一串十六分音符变成少数长音，谱面更好读；\n"
+        "代价是丢掉「一字一音」的颗粒感。只影响导出，不用重新分析音频。"
+    )
+    merge_row.addWidget(merge_check)
+    merge_hint = QLabel("念唱段更简洁，节奏细节会变少")
+    merge_hint.setObjectName("sub")
+    merge_row.addWidget(merge_hint)
+    merge_row.addStretch(1)
+    pv.addLayout(merge_row)
+
+    merge_divider = QFrame()
+    merge_divider.setFrameShape(QFrame.HLine)
+    merge_divider.setFixedHeight(1)
+    merge_divider.setStyleSheet(f"background: {LINE}; border: none;")
+    pv.addWidget(merge_divider)
+
     pc = QHBoxLayout()
     pc.setSpacing(10)
     pc.addWidget(QLabel("解析线程"))
@@ -1279,6 +1307,25 @@ def main() -> None:
         refresh_separate_state()
 
     sep_check.toggled.connect(on_separate_toggled)
+
+    merge_check.setChecked(bool(load_settings().get("merge_repeats")))
+
+    def refresh_merge_state(*_args) -> None:
+        on = merge_check.isChecked()
+        merge_check.setText("✓ 同音合并成长音" if on else "同音合并成长音")
+        merge_hint.setText("已开启：连续同音会并成长音" if on
+                           else "念唱段更简洁，节奏细节会变少")
+
+    def on_merge_toggled(checked: bool) -> None:
+        data = load_settings()
+        data["merge_repeats"] = bool(checked)
+        save_settings(data)
+        logbox.append("已开启同音合并：首尾相接的同音会并成一个长音"
+                      if checked else "已关闭同音合并：保留每个音的原始时值")
+        refresh_merge_state()
+
+    merge_check.toggled.connect(on_merge_toggled)
+    refresh_merge_state()
 
     cache_row = QHBoxLayout()
     cache_row.setSpacing(10)
@@ -1806,10 +1853,11 @@ def main() -> None:
         goto(3)
 
         separate = sep_check.isChecked()
+        merge_repeats = merge_check.isChecked()
 
         def target() -> None:
             result = transcribe(audio, bpm, meter, output, analysis_dir, env, emit, cancel,
-                                separate=separate)
+                                separate=separate, merge_repeats=merge_repeats)
             if result is not None:
                 last_output.append(result)
                 emit("done", str(result), None)
@@ -1922,6 +1970,11 @@ def main() -> None:
 
     if shot is not None:
         def _grab() -> None:
+            # 调试用：确认每页内容有没有超出可视高度（超了就会出现滚动条）
+            if os.environ.get("JIANPU_DEBUG_SCROLL") == "1":
+                for index, area in enumerate(window.findChildren(QScrollArea)):
+                    bar = area.verticalScrollBar()
+                    print(f"page{index} scroll max={bar.maximum()}", flush=True)
             window.grab().save(str(shot))
             app.quit()
 

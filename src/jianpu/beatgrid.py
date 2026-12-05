@@ -22,6 +22,8 @@ from statistics import median
 STEPS_PER_QUARTER = 4  # 网格精度：一个四分音符切 4 份，即十六分音符
 MIN_EVENT_STEPS = 1
 BAR_BEAT_CANDIDATES = (2, 3, 4, 6, 8)
+# 同音高、首尾相接（间隔不超过这个秒数）的连续音符视为同一个音的延续
+MERGE_GAP_SECONDS = 0.03
 # 允许写出的时值（单位：十六分音符）。都是能直接写成 <type> 的标准值：
 # 16 全音符、12 附点二分、8 二分、6 附点四分、4 四分、3 附点八分、2 八分、1 十六分。
 STANDARD_STEPS = (16, 12, 8, 6, 4, 3, 2, 1)
@@ -302,6 +304,35 @@ def _snap_steps(steps: int, limit: int | None) -> int:
     return best
 
 
+def _merge_repeats(notes: list[tuple[float, float, int, int]]
+                   ) -> list[tuple[float, float, int, int]]:
+    """把首尾相接的连续同音并成一个长音，按 track 分别处理。
+
+    SheetSage2 会把长音切成一串首尾间隔为 0 的同音（念唱段尤其明显，一小节能
+    堆十几个十六分）。合并后节奏更好读，代价是丢掉「一字一音」的颗粒感，所以
+    只在用户显式打开时启用。
+    """
+    by_track: dict[int, list[tuple[float, float, int, int]]] = {}
+    for start, end, midi, track in notes:
+        by_track.setdefault(track, []).append((start, end, midi, track))
+
+    merged: list[tuple[float, float, int, int]] = []
+    for track, items in by_track.items():
+        items.sort()
+        current = list(items[0])
+        for start, end, midi, _ in items[1:]:
+            # 允许一点点重叠（模型偶尔把相邻音写重叠），但不能跨过真正的休止
+            gap = start - current[1]
+            if midi == current[2] and -0.05 <= gap <= MERGE_GAP_SECONDS:
+                current[1] = max(current[1], end)
+            else:
+                merged.append(tuple(current))
+                current = [start, end, midi, track]
+        merged.append(tuple(current))
+    merged.sort()
+    return merged
+
+
 class _Timeline:
     def __init__(self, bars: list[Bar]) -> None:
         self.bars = bars
@@ -321,12 +352,15 @@ class _Timeline:
         return bar.start_step + max(0, min(bar.steps - 1, offset))
 
 
-def rebuild(events_path: Path, beats_path: Path, fallback_bpm: float | None = None) -> Rebuilt:
+def rebuild(events_path: Path, beats_path: Path, fallback_bpm: float | None = None,
+            merge_repeats: bool = False) -> Rebuilt:
     """按 Beat This 的网格重排小节。失败时抛 :class:`GridUnavailable`。"""
     notes, chord_points, sections, key = _load_events(events_path)
     beats, downbeats = _load_beats(beats_path)
     if not notes:
         raise GridUnavailable("谱面分析没有输出可用音符")
+    if merge_repeats:
+        notes = _merge_repeats(notes)
 
     period = _pulse_period(beats)
     # 不要用谱面 Q: 直接做 2:1 校正：SheetSage2 会把 4/4 慢歌写成半速，
@@ -388,7 +422,14 @@ def rebuild(events_path: Path, beats_path: Path, fallback_bpm: float | None = No
     for line in monophonic.values():
         for index, item in enumerate(line):
             limit = line[index + 1][0] - item[0] if index + 1 < len(line) else None
-            item[1] = _snap_steps(item[1], limit)
+            # 合并出来的长音常常不是标准时值（如 15 个十六分）。吸到 12 会在音还
+            # 没结束的地方插一个假休止，所以只要放得下就保留原长度，让后面的
+            # _decompose 拆成带连音的标准时值。
+            if merge_repeats and item[1] > 2 * STEPS_PER_QUARTER and (
+                    limit is None or limit >= item[1]):
+                item[1] = max(MIN_EVENT_STEPS, item[1])
+            else:
+                item[1] = _snap_steps(item[1], limit)
 
     events: list[Event] = []
     bar_starts = [bar.start_step for bar in bars]
