@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
 import signal
@@ -29,6 +30,16 @@ SEPARATE_RTF = 1.15
 SHEET_RTF = 5.4
 BEAT_RTF = 1.9
 FALLBACK_SECONDS = 50.0
+
+# SheetSage2 内部会打出英文阶段名，翻译一下，免得界面上突然冒英文
+STAGE_LABELS = {
+    "audio": "读取音频",
+    "encoding": "编码音频",
+    "decoding": "解码音频",
+    "window_complete": "分段推理",
+    "notation": "生成谱面",
+    "complete": "收尾",
+}
 
 
 def emit(payload: dict) -> None:
@@ -135,6 +146,7 @@ class Progress:
         with self._lock:
             base = self.items[self.index]["label"] if 0 <= self.index < len(self.items) else ""
             if stage:
+                stage = STAGE_LABELS.get(stage, stage)
                 # 子进程文案更具体（如「分离人声 3/7 段」）：已经说明白当前在做
                 # 什么就直接用，否则补上阶段名（如「正在转谱（人声轨）· 加载模型」）
                 key = stage[:4]
@@ -166,9 +178,12 @@ class Progress:
                 if not (0 <= self.index < len(self.items)) or self._real:
                     continue
                 expected = max(1.0, self.items[self.index]["weight"])
-                elapsed = time.monotonic() - self._started
-                # 没有真实比例时按时间推进，封顶 92%，免得卡在 100% 却还在算
-                self.frac = max(self.frac, min(0.92, elapsed / expected))
+                ratio = (time.monotonic() - self._started) / expected
+                if ratio <= 1.0:
+                    self.frac = max(self.frac, ratio * 0.9)
+                else:
+                    # 超时后仍缓慢推进：既不卡死在 92%，也不会假报完成
+                    self.frac = max(self.frac, 0.9 + 0.085 * (1.0 - math.exp(-(ratio - 1.0))))
             self._emit()
 
 
