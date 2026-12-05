@@ -137,6 +137,28 @@ if (-not (Test-Path $buildPython)) {
 & $buildPython -m pip install --no-warn-script-location --retries 5 --timeout 120 `
   --index-url $PipIndex "pyinstaller" "PySide6-Essentials==6.8.3"
 
+# 图标与安装向导图：源文件改了才重画，避免每次构建都跑一遍 Qt
+$iconSvg = Join-Path $resources "icon.svg"
+if ((Test-Path $iconSvg) -and
+    (-not (Test-Path (Join-Path $resources "icon.ico")) -or
+     (Get-Item $iconSvg).LastWriteTime -gt (Get-Item (Join-Path $resources "icon.ico")).LastWriteTime)) {
+  Write-Host "==> Regenerating icons"
+  & $buildPython (Join-Path $PSScriptRoot "make_icon.py")
+  if ($LASTEXITCODE -ne 0) { throw "icon generation failed" }
+}
+if (-not (Test-Path (Join-Path $resources "win-wizard.bmp"))) {
+  Write-Host "==> Generating installer wizard image"
+  & $buildPython (Join-Path $PSScriptRoot "make_win_wizard.py")
+  if ($LASTEXITCODE -ne 0) { throw "wizard image generation failed" }
+}
+
+# exe 的文件属性版本号与安装包版本号都取自 src\jianpu\__init__.py
+$versionOut = & $buildPython (Join-Path $PSScriptRoot "make_win_version.py")
+if ($LASTEXITCODE -ne 0) { throw "version resource generation failed" }
+$appVersion = ($versionOut | Select-String -Pattern '^VERSION=' | Select-Object -First 1).ToString().Split('=')[1]
+if (-not $appVersion) { throw "cannot read app version" }
+Write-Host "==> App version $appVersion"
+
 $spec = Join-Path $root "packaging\jianpu_win.spec"
 & $buildPython -m PyInstaller $spec `
   --distpath $dist `
@@ -163,7 +185,7 @@ foreach ($base in @(${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
 }
 if ($iscc) {
   $iss = Join-Path $PSScriptRoot "windows_installer.iss"
-  & $iscc $iss
+  & $iscc "/DMyAppVersion=$appVersion" $iss
   if ($LASTEXITCODE -ne 0) { throw "Inno Setup compile failed (exit $LASTEXITCODE)" }
   $setupExe = Join-Path $release "JianpuAssistant-Setup-x64.exe"
   if (-not (Test-Path $setupExe)) { throw "Installer output missing: $setupExe" }

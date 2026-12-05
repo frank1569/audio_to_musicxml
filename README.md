@@ -4,7 +4,7 @@
 
 ## 使用
 
-1. 打开 `简谱助手.dmg`，安装窗口里把「简谱助手」图标拖到右边的「应用程序」文件夹，之后从「应用程序」或启动台打开即可。
+1. 打开 `简谱助手.dmg`，安装窗口里把「简谱助手」图标拖到右边的「应用程序」文件夹，之后从「应用程序」或启动台打开即可。Windows 版运行 `JianpuAssistant-Setup-x64.exe`，按向导装好后从桌面或开始菜单打开。
 2. 启动后界面按四步引导推进，顶部步骤条显示当前进度：
 
    | 步骤 | 内容 | 说明 |
@@ -91,14 +91,18 @@ JIANPU_RUNTIME_SIZE=308986834 \
 "dist_lite/简谱助手.app/Contents/MacOS/简谱助手"
 ```
 
-## Windows 测试版
+## Windows 版
 
-Windows 版使用同一套 SheetSage2 / MERT 转谱流程，当前仅供测试。exe 不能从 macOS 直接打包，需要在 Windows x64 环境构建：
+Windows 版与 macOS 版是同一份界面代码（`scripts/app.py`），四步引导、分离人声、同音合并、百分比进度与日志折叠完全一致；差别只在系统层面：字体用微软雅黑、任务栏图标取 exe 自带的 ico、安装方式换成安装向导（可建桌面快捷方式）。
+
+exe 不能从 macOS 直接打包，需要在 Windows x64 环境构建：
 
 1. 在 Windows 上运行 `packaging\build_windows.ps1`（不带参数）生成 `resources/runtime_win.zip`，上传到魔搭并用 `make_manifest.py --platform windows` 登记；
 2. 将项目推送到 GitHub；
-3. 在 Actions 中运行 `Build Windows exe`（CI 用 `-SkipRuntime`，只打 exe，几分钟完成）；
-4. 下载 artifact `JianpuAssistant-windows-x64`，解压后运行 `JianpuAssistant.exe`（首次启动同样会下载运行时）。
+3. 在 Actions 中运行 `Build Windows package`（CI 用 `-SkipRuntime`，只打 exe，几分钟完成）；
+4. 下载 `JianpuAssistant-Setup-x64.exe` 双击安装，或下载绿色版 zip 解压后运行 `JianpuAssistant.exe`（首次启动同样会下载运行时）。
+
+安装包与 exe 的版本号、图标、安装向导侧边图都由 `packaging/build_windows.ps1` 自动生成，版本号唯一来源是 `src/jianpu/__init__.py` 的 `__version__`。
 
 详细步骤见 `packaging/README-windows.md`。
 
@@ -121,6 +125,9 @@ MP3、WAV、M4A、AAC、FLAC。
 - `packaging/jianpu_lite.spec` — macOS 瘦身版打包配置
 - `packaging/jianpu_win.spec` — Windows 瘦身版打包配置
 - `packaging/build_mac.sh` — macOS 打包 + DMG
+- `packaging/build_windows.ps1` — Windows 打包 + 安装程序
+- `packaging/make_win_wizard.py` — Windows 安装向导侧边图
+- `packaging/make_win_version.py` — exe 版本资源（版本号取自 `src/jianpu/__init__.py`）
 - `packaging/make_manifest.py` — 生成运行时下载清单
 - `packaging/upload_runtime.sh` — 上传运行时到 GitHub Releases
 - `.github/workflows/build-windows.yml` — Windows 自动构建

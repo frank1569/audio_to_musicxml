@@ -28,7 +28,17 @@ https://github.com/frank1569/audio_to_musicxml/releases/download/win-latest/Jian
 
 - `JianpuAssistant-Setup-x64.exe`：单文件安装程序（Inno Setup），双击装到
   `C:\Program Files\JianpuAssistant`，自动建开始菜单/桌面快捷方式，带卸载项。
+  安装向导的图标与侧边图跟应用一致（`resources/icon.ico`、`resources/win-wizard.bmp`）。
 - `JianpuAssistant-windows-x64.zip`：绿色版，解压后运行 `JianpuAssistant\JianpuAssistant.exe`。
+
+## 版本号与图标
+
+版本号唯一来源是 `src/jianpu/__init__.py` 的 `__version__`。`build_windows.ps1` 会调用
+`packaging/make_win_version.py` 生成 exe 的版本资源（文件属性里可见），并用同一个值
+`/DMyAppVersion=…` 传给 Inno Setup，所以安装包、exe、卸载项三处不会出现版本不一致。
+
+图标源文件是 `resources/icon.svg`。`icon.ico` 过期时构建脚本会用 `make_icon.py` 重新生成；
+安装向导侧边图由 `make_win_wizard.py` 生成（缺文件时才跑）。
 
 也可以在 Actions 页面下载 artifact `JianpuAssistant-windows-x64`（保留 14 天）。
 
@@ -90,7 +100,9 @@ release_windows/JianpuAssistant-Setup-x64.exe
 3. 第 3 步选择音频，可调「解析线程」（默认按物理核数）；「分析缓存」一栏会显示当前曲子是否已分析过，可一键清除后重新分析。
    勾选「分离人声后再转谱」会先分离人声，再用人声轨与原始混音各转一次谱并合并，旋律更干净但耗时约翻倍；
    该功能需要第 2 步额外下载人声分离模型（约 334 MB，可选）。
-4. 第 4 步导出 MusicXML。
+   「同音合并成长音」把首尾相接的同音并成长音，只影响导出、不用重新分析。
+   运行日志默认折叠成一行，展开后显示完整输出。
+4. 第 4 步导出 MusicXML，转谱过程中显示百分比与「还需约 X 分 X 秒」。
 
 ## 注意事项
 

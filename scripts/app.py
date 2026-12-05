@@ -46,6 +46,17 @@ TEXT = "#2C2C2A"
 MUTED = "#75746E"
 LINE = "#E5E3DA"
 
+# 两个平台用各自的系统字体，字形宽度不同，字号与间距按同一套数值对齐
+if sys.platform == "win32":
+    UI_FONT = "Microsoft YaHei UI"
+    MONO_FONT = "Consolas"
+elif sys.platform == "darwin":
+    UI_FONT = "PingFang SC"
+    MONO_FONT = "Menlo"
+else:
+    UI_FONT = "Noto Sans CJK SC"
+    MONO_FONT = "DejaVu Sans Mono"
+
 
 RUNTIME_DEPS = [
     "numpy<2", "scipy==1.13.1",
@@ -740,13 +751,14 @@ def main() -> None:
     class Hero(QWidget):
         """首屏封面：深绿渐变 + 声波 + 简谱数字。"""
 
-        def __init__(self, parent=None) -> None:
+        def __init__(self, parent=None, compact: bool = False) -> None:
             super().__init__(parent)
-            self.setMinimumHeight(120)
-            self.setMaximumHeight(120)
+            height = 106 if compact else 120
+            self.setMinimumHeight(height)
+            self.setMaximumHeight(height)
 
             lay = QVBoxLayout(self)
-            lay.setContentsMargins(28, 22, 28, 22)
+            lay.setContentsMargins(28, 16 if compact else 22, 28, 16 if compact else 22)
             lay.setSpacing(4)
             lay.addStretch(1)
             name = QLabel(BRAND)
@@ -786,7 +798,7 @@ def main() -> None:
                 p.drawRoundedRect(QRectF(x0 + i * (width + gap), base - h, width, h), 2.4, 2.4)
 
             # 右上角简谱数字水印
-            font = QFont("PingFang SC")
+            font = QFont(UI_FONT)
             font.setPointSize(78)
             font.setBold(True)
             p.setFont(font)
@@ -797,11 +809,12 @@ def main() -> None:
     class StepBar(QWidget):
         """四步进度条：已完成打勾，当前步高亮。"""
 
-        def __init__(self, steps, parent=None) -> None:
+        def __init__(self, steps, parent=None, compact: bool = False) -> None:
             super().__init__(parent)
             self.steps = list(steps)
             self.current = 0
-            self.setFixedHeight(58)
+            self.compact = compact
+            self.setFixedHeight(52 if compact else 58)
 
         def set_current(self, index: int) -> None:
             index = max(0, min(len(self.steps) - 1, index))
@@ -816,7 +829,7 @@ def main() -> None:
             usable = self.width() - margin * 2
             step = usable / (n - 1) if n > 1 else 0.0
             xs = [margin + i * step for i in range(n)]
-            y = 19.0
+            y = 15.0 if self.compact else 19.0
 
             for i in range(n - 1):
                 done = i < self.current
@@ -834,7 +847,7 @@ def main() -> None:
                 p.setBrush(fill)
                 p.drawEllipse(QPointF(xs[i], y), 12.5, 12.5)
 
-                font = QFont("PingFang SC")
+                font = QFont(UI_FONT)
                 font.setPointSize(10)
                 font.setBold(True)
                 p.setFont(font)
@@ -854,11 +867,11 @@ def main() -> None:
         dropped = Signal(str)
         clicked = Signal()
 
-        def __init__(self, parent=None) -> None:
+        def __init__(self, parent=None, compact: bool = False) -> None:
             super().__init__(parent)
             self.setObjectName("drop")
             self.setAcceptDrops(True)
-            self.setFixedHeight(124)
+            self.setFixedHeight(108 if compact else 124)
             self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
             self.setCursor(Qt.PointingHandCursor)
             lay = QVBoxLayout(self)
@@ -908,12 +921,38 @@ def main() -> None:
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName(BRAND)
     app.aboutToQuit.connect(terminate_active_processes)
+    if sys.platform == "win32":
+        # 让任务栏用 exe 自带的图标并把窗口归到同一个应用下，否则会显示 Python 图标
+        try:
+            import ctypes
+
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                "com.jianpu.transcriber")
+        except Exception:  # noqa: BLE001
+            pass
 
     window = QWidget()
     window.setWindowTitle(BRAND)
     # JIANPU_WIN_H 只用于布局自检（模拟小屏把窗口压扁的情况）
-    window.resize(960, int(os.environ.get("JIANPU_WIN_H") or 900))
-    window.setMinimumSize(800, 600)
+    win_w, win_h = 960, 900
+    screen = app.primaryScreen()
+    if screen is not None:
+        # Windows 上常见 125%/150% 缩放，逻辑分辨率比 mac 小，
+        # 默认高度按可用桌面收缩，避免窗口下缘跑到屏幕外
+        avail = screen.availableGeometry()
+        win_w = min(win_w, max(820, avail.width() - 80))
+        win_h = min(win_h, max(600, avail.height() - 64))
+    override_h = os.environ.get("JIANPU_WIN_H") or ""
+    if override_h.isdigit():
+        win_h = int(override_h)
+    window.resize(win_w, win_h)
+    window.setMinimumSize(780, 560)
+    if screen is not None:
+        geo = screen.availableGeometry()
+        window.move(geo.center() - window.rect().center())
+
+    # 窗口偏矮时收一点封面与拖放区，保证第 3 步的主按钮不用滚动就能看到
+    compact = win_h < 820
 
     # 窗口图标：macOS/Windows 的包图标由 icns/ico 决定，这里给未打包运行与任务栏兜底
     icon_file = resource_root() / "icon.png"
@@ -924,7 +963,8 @@ def main() -> None:
         window.setWindowIcon(QIcon(str(icon_file)))
     window.setStyleSheet(f"""
         QWidget {{ background: {BG}; color: {TEXT};
-                  font-family: 'PingFang SC', 'Microsoft YaHei', sans-serif; font-size: 13px; }}
+                  font-family: '{UI_FONT}', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+                  font-size: 13px; }}
         QLabel {{ background: transparent; }}
         QFrame#card {{ background: {CARD}; border: 1px solid {LINE}; border-radius: 10px; }}
         QFrame#drop {{ background: #FCFBF7; border: 2px dashed #D9D6C8; border-radius: 12px; }}
@@ -933,7 +973,7 @@ def main() -> None:
         QLabel#sub {{ color: {MUTED}; }}
         QLabel#status {{ color: {ACCENT}; }}
         QLabel#path {{ background: #F4F2EA; border-radius: 6px; padding: 8px 10px;
-                       font-family: 'Menlo', 'Consolas', monospace; font-size: 11.5px; }}
+                       font-family: '{MONO_FONT}', 'Menlo', 'Consolas', monospace; font-size: 11.5px; }}
         QLineEdit, QComboBox {{ background: #FCFBF7; border: 1px solid {LINE};
                                border-radius: 6px; padding: 7px 9px; }}
         QPushButton {{ background: #EAE7DE; border: none; border-radius: 6px; padding: 8px 16px; }}
@@ -955,7 +995,7 @@ def main() -> None:
         QPushButton#loghead:hover {{ background: transparent; color: {TEXT}; }}
         QPushButton#loghead:checked {{ background: transparent; color: {TEXT}; }}
         QTextEdit {{ background: #FBFAF5; border: 1px solid {LINE}; border-radius: 6px;
-                     font-family: 'Menlo', 'Consolas', monospace; font-size: 10.5px; color: {MUTED}; }}
+                     font-family: '{MONO_FONT}', 'Menlo', 'Consolas', monospace; font-size: 10.5px; color: {MUTED}; }}
         QProgressBar {{ border: none; background: #E8E6DE; border-radius: 5px; height: 9px; }}
         QProgressBar::chunk {{ background: {ACCENT}; border-radius: 5px; }}
         QScrollArea {{ background: transparent; border: none; }}
@@ -968,11 +1008,11 @@ def main() -> None:
     """)
 
     outer = QVBoxLayout(window)
-    outer.setContentsMargins(24, 18, 24, 12)
-    outer.setSpacing(10)
+    outer.setContentsMargins(24, 14 if compact else 18, 24, 10)
+    outer.setSpacing(8 if compact else 10)
 
-    outer.addWidget(Hero())
-    stepbar = StepBar(STEPS)
+    outer.addWidget(Hero(compact=compact))
+    stepbar = StepBar(STEPS, compact=compact)
     outer.addWidget(stepbar)
 
     stack = QStackedWidget()
@@ -1144,7 +1184,7 @@ def main() -> None:
     au_desc.setWordWrap(True)
     al.addWidget(au_desc)
 
-    drop = DropArea()
+    drop = DropArea(compact=compact)
     al.addWidget(drop)
 
     audio_edit = QLineEdit()

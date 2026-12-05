@@ -24,6 +24,11 @@ exe_icon = os.path.join(APP_ROOT, "resources", "icon.ico")
 if not os.path.isfile(exe_icon):
     exe_icon = None
 
+# 文件属性里的「简谱助手 1.1.0」，由 packaging/make_win_version.py 生成
+version_file = os.path.join(APP_ROOT, "packaging", "win_version.txt")
+if not os.path.isfile(version_file):
+    version_file = None
+
 QT_EXCLUDES = [
     "PySide6.QtQml", "PySide6.QtQuick", "PySide6.QtQuickWidgets",
     "PySide6.QtQuickControls2", "PySide6.QtVirtualKeyboard",
@@ -48,6 +53,10 @@ a = Analysis(
         "jianpu.engines",
         "jianpu.pipeline",
         "jianpu.musicxml",
+        "jianpu.merge",
+        "jianpu.beatgrid",
+        "jianpu.separate",
+        "jianpu.paths",
         "PySide6.QtCore",
         "PySide6.QtGui",
         "PySide6.QtWidgets",
@@ -64,6 +73,6 @@ a = Analysis(
 pyz = PYZ(a.pure)
 exe = EXE(
     pyz, a.scripts, [], exclude_binaries=True,
-    name="JianpuAssistant", icon=exe_icon, console=False,
+    name="JianpuAssistant", icon=exe_icon, version=version_file, console=False,
 )
 coll = COLLECT(exe, a.binaries, a.zipfiles, a.datas, name="JianpuAssistant")

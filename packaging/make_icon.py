@@ -99,20 +99,24 @@ def main() -> int:
         for name in names:
             image(size).save(str(iconset / name), "PNG")
 
+    # icns 只有 macOS 的 iconutil 能做；Windows 构建机上没有，跳过即可
     icns = OUT / "icon.icns"
-    result = subprocess.run(["iconutil", "-c", "icns", str(iconset), "-o", str(icns)],
-                            capture_output=True, text=True)
-    if result.returncode != 0:
-        print("iconutil 失败：" + result.stderr[-300:], file=sys.stderr)
-        return 1
+    if shutil.which("iconutil"):
+        result = subprocess.run(["iconutil", "-c", "icns", str(iconset), "-o", str(icns)],
+                                capture_output=True, text=True)
+        if result.returncode != 0:
+            print("iconutil 失败：" + result.stderr[-300:], file=sys.stderr)
+            return 1
+    else:
+        print("跳过 icon.icns（非 macOS 环境）")
     shutil.rmtree(iconset, ignore_errors=True)
 
     write_ico(OUT / "icon.ico", [(s, png_bytes(image(s))) for s in ICO_SIZES])
     image(512).save(str(OUT / "icon.png"), "PNG")
 
-    print(f"icon.icns {icns.stat().st_size // 1024} KB · "
-          f"icon.ico {(OUT / 'icon.ico').stat().st_size // 1024} KB · "
-          f"icon.png {(OUT / 'icon.png').stat().st_size // 1024} KB")
+    print(f"icon.ico {(OUT / 'icon.ico').stat().st_size // 1024} KB · "
+          f"icon.png {(OUT / 'icon.png').stat().st_size // 1024} KB"
+          + (f" · icon.icns {icns.stat().st_size // 1024} KB" if icns.is_file() else ""))
     return 0
 
 
