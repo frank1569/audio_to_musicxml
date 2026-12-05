@@ -293,10 +293,10 @@ def analyze(audio: Path, analysis_dir: Path, separate: bool = False) -> None:
             from .merge import merge_events
 
             stats = merge_events(vocal_out / "events.json", mix_out / "events.json",
-                                 primary / "events.json")
+                                 primary / "events.json", vocals)
             emit_stage(
-                "转谱结果已合并：人声 {vocals_notes} 个音，混音补 {mix_added} 个音，"
-                "忽略 {mix_skipped} 个伴奏重影".format(**stats)
+                "转谱结果已合并：人声 {vocals_notes} 个音，混音补 {mix_added} 个，"
+                "器乐声部 {mix_instrument} 个，忽略 {mix_skipped} 个重影".format(**stats)
             )
         except Exception as exc:  # noqa: BLE001
             # 合并失败不能挡住出谱：退回只看混音，行为与旧版本一致
