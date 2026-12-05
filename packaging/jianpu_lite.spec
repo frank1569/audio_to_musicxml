@@ -7,8 +7,14 @@
 """
 
 import os
+import re
 
 APP_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(SPEC)))
+
+# 版本号唯一来源：src/jianpu/__init__.py
+_init = os.path.join(APP_ROOT, "src", "jianpu", "__init__.py")
+with open(_init, encoding="utf-8") as fh:
+    APP_VERSION = re.search(r'__version__\s*=\s*"([^"]+)"', fh.read()).group(1)
 
 datas = [
     (os.path.join(APP_ROOT, "src", "jianpu"), "src/jianpu"),
@@ -77,6 +83,8 @@ app = BUNDLE(
     icon=app_icon,
     bundle_identifier="com.jianpu.transcriber",
     info_plist={
+        "CFBundleShortVersionString": APP_VERSION,
+        "CFBundleVersion": APP_VERSION,
         "NSHighResolutionCapable": True,
         "LSMinimumSystemVersion": "11.0",
     },

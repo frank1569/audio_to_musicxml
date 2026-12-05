@@ -1021,6 +1021,22 @@ def main() -> None:
     stack.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
     outer.addWidget(stack, 1)
 
+    # 第 3 步的主按钮钉在滚动区外面（按钮本身在下面创建后挂进来），
+    # 窗口再矮也不用滚才能点到「开始转谱」
+    start_footer = QWidget()
+    foot_lay = QVBoxLayout(start_footer)
+    foot_lay.setContentsMargins(0, 0, 0, 0)
+    foot_lay.setSpacing(8)
+    foot_divider = QFrame()
+    foot_divider.setFrameShape(QFrame.HLine)
+    foot_divider.setFixedHeight(1)
+    foot_divider.setStyleSheet(f"background: {LINE}; border: none;")
+    foot_lay.addWidget(foot_divider)
+    start_row = QHBoxLayout()
+    foot_lay.addLayout(start_row)
+    start_footer.hide()
+    outer.addWidget(start_footer, 0)
+
     sig = Signals()
     q: queue.Queue[tuple] = queue.Queue()
     cancel = threading.Event()
@@ -1048,6 +1064,7 @@ def main() -> None:
     def goto(index: int) -> None:
         stepbar.set_current(index)
         stack.setCurrentIndex(index)
+        start_footer.setVisible(index == 2)
 
     # ---------- 第 1 步：运行环境 ----------
     rt_page = QWidget()
@@ -1394,10 +1411,8 @@ def main() -> None:
 
     btn_start = QPushButton("开始转谱")
     btn_start.setObjectName("primary")
-    start_row = QHBoxLayout()
     start_row.addWidget(btn_start)
     start_row.addStretch(1)
-    al.addLayout(start_row)
     al.addStretch(1)
 
     # ---------- 第 4 步：导出 ----------
