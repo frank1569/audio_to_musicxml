@@ -911,7 +911,8 @@ def main() -> None:
 
     window = QWidget()
     window.setWindowTitle(BRAND)
-    window.resize(960, 900)
+    # JIANPU_WIN_H 只用于布局自检（模拟小屏把窗口压扁的情况）
+    window.resize(960, int(os.environ.get("JIANPU_WIN_H") or 900))
     window.setMinimumSize(800, 600)
 
     # 窗口图标：macOS/Windows 的包图标由 icns/ico 决定，这里给未打包运行与任务栏兜底
@@ -949,6 +950,10 @@ def main() -> None:
         QPushButton#toggle:hover {{ background: #F4F2EA; }}
         QPushButton#toggle:checked {{ background: #E4EFE9; border-color: {ACCENT};
                                      color: {ACCENT_DARK}; font-weight: bold; }}
+        QPushButton#loghead {{ background: transparent; border: none; text-align: left;
+                              padding: 2px 2px; color: {MUTED}; font-size: 11.5px; }}
+        QPushButton#loghead:hover {{ background: transparent; color: {TEXT}; }}
+        QPushButton#loghead:checked {{ background: transparent; color: {TEXT}; }}
         QTextEdit {{ background: #FBFAF5; border: 1px solid {LINE}; border-radius: 6px;
                      font-family: 'Menlo', 'Consolas', monospace; font-size: 10.5px; color: {MUTED}; }}
         QProgressBar {{ border: none; background: #E8E6DE; border-radius: 5px; height: 9px; }}
@@ -963,8 +968,8 @@ def main() -> None:
     """)
 
     outer = QVBoxLayout(window)
-    outer.setContentsMargins(24, 20, 24, 18)
-    outer.setSpacing(12)
+    outer.setContentsMargins(24, 18, 24, 12)
+    outer.setSpacing(10)
 
     outer.addWidget(Hero())
     stepbar = StepBar(STEPS)
@@ -1272,7 +1277,7 @@ def main() -> None:
             env["JIANPU_THREADS"] = str(value)
         else:
             env.pop("JIANPU_THREADS", None)
-        logbox.append(f"解析线程已设为：{thread_combo.currentText()}")
+        log_line(f"解析线程已设为：{thread_combo.currentText()}")
 
     thread_combo.currentIndexChanged.connect(on_threads_changed)
 
@@ -1302,7 +1307,7 @@ def main() -> None:
         data = load_settings()
         data["separate"] = bool(checked)
         save_settings(data)
-        logbox.append("已开启人声分离：先分离人声，再用人声轨与混音各转一次谱"
+        log_line("已开启人声分离：先分离人声，再用人声轨与混音各转一次谱"
                       if checked else "已关闭人声分离：直接对原始混音转谱")
         refresh_separate_state()
 
@@ -1320,7 +1325,7 @@ def main() -> None:
         data = load_settings()
         data["merge_repeats"] = bool(checked)
         save_settings(data)
-        logbox.append("已开启同音合并：首尾相接的同音会并成一个长音"
+        log_line("已开启同音合并：首尾相接的同音会并成一个长音"
                       if checked else "已关闭同音合并：保留每个音的原始时值")
         refresh_merge_state()
 
@@ -1428,13 +1433,48 @@ def main() -> None:
     for page in (rt_page, md_page, au_page, ex_page):
         stack.addWidget(wrap_scroll(page))
 
+    # 运行日志默认折叠：只留一条细标题，把垂直空间让给页面和主按钮。
+    # 小屏（窗口被压到 850 以下）时展开才需要，平时不占地方。
+    log_head = QPushButton("▸ 运行日志")
+    log_head.setObjectName("loghead")
+    log_head.setCheckable(True)
+    log_head.setChecked(False)
+    log_head.setFixedHeight(20)
+    log_head.setCursor(Qt.PointingHandCursor)
+    log_head.setToolTip("展开/收起运行日志")
+    outer.addWidget(log_head, 0)
+
     logbox = QTextEdit()
     logbox.setReadOnly(True)
     # 固定高度，避免小窗口时日志框抢走内容区的垂直空间
     logbox.setFixedHeight(84)
     logbox.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
     logbox.setPlaceholderText("运行日志")
+    logbox.hide()
     outer.addWidget(logbox, 0)
+
+    def log_line(text: str) -> None:
+        logbox.append(text)
+        if not log_head.isChecked():
+            # 折叠时用标题提示有新日志，免得用户以为没输出
+            count = logbox.document().blockCount()
+            log_head.setText(f"▸ 运行日志 · {count} 条")
+
+    def log_clear() -> None:
+        logbox.clear()
+        if not log_head.isChecked():
+            log_head.setText("▸ 运行日志")
+
+    def on_log_toggled(checked: bool) -> None:
+        logbox.setVisible(checked)
+        if checked:
+            log_head.setText("▾ 运行日志")
+            logbox.verticalScrollBar().setValue(logbox.verticalScrollBar().maximum())
+        else:
+            count = logbox.document().blockCount()
+            log_head.setText(f"▸ 运行日志 · {count} 条" if count else "▸ 运行日志")
+
+    log_head.toggled.connect(on_log_toggled)
 
     last_output: list[Path] = []
     busy = {"rt": False, "md": False, "tx": False}
@@ -1521,7 +1561,7 @@ def main() -> None:
     # ---------- 队列消息 ----------
     def ui_message(kind: str, a, b) -> None:
         if kind == "log":
-            logbox.append(str(a))
+            log_line(str(a))
         elif kind == "nav":
             goto(int(a))
         elif kind == "rt_size_text":
@@ -1608,6 +1648,9 @@ def main() -> None:
             ex_status.setStyleSheet("color: #B4453B;")
             ex_status.setText(str(a))
             btn_again.setEnabled(True)
+            # 出错时把折叠的日志展开，省得用户还要自己点
+            if not log_head.isChecked():
+                log_head.setChecked(True)
             QMessageBox.critical(window, "出错了", str(a))
         elif kind == "done":
             set_tx_busy(False)
@@ -1639,7 +1682,7 @@ def main() -> None:
     # ---------- 动作 ----------
     def on_download_runtime() -> None:
         cancel.clear()
-        logbox.clear()
+        log_clear()
         set_rt_busy(True)
         rt_state.setStyleSheet(f"color: {ACCENT};")
         rt_state.setText("准备下载…")
@@ -1664,7 +1707,7 @@ def main() -> None:
         if busy["md"] or not keys:
             return
         cancel.clear()
-        logbox.clear()
+        log_clear()
         md_bar.setRange(0, 0)
         md_state.setStyleSheet(f"color: {ACCENT};")
         md_state.setText("正在连接下载服务器…")
@@ -1792,10 +1835,10 @@ def main() -> None:
             except OSError as exc:
                 failed.append(f"{item.name}：{exc}")
         if failed:
-            logbox.append("部分缓存删除失败：\n" + "\n".join(failed))
+            log_line("部分缓存删除失败：\n" + "\n".join(failed))
             QMessageBox.warning(window, BRAND, "部分缓存删除失败，详见日志")
         else:
-            logbox.append(f"已清除 {removed} 首曲子的分析缓存")
+            log_line(f"已清除 {removed} 首曲子的分析缓存")
         refresh_cache_state()
 
     def on_clear_current() -> None:
@@ -1839,7 +1882,7 @@ def main() -> None:
         analysis_dir = audio.parent / f".{audio.stem}-raw-analysis"
 
         cancel.clear()
-        logbox.clear()
+        log_clear()
         last_output.clear()
         btn_open.setEnabled(False)
         btn_again.setEnabled(False)
@@ -1929,7 +1972,7 @@ def main() -> None:
             status = model_status(env)
         except Exception as exc:
             emit("md_init", "", None)
-            logbox.append(f"模型状态检测失败：{exc}")
+            log_line(f"模型状态检测失败：{exc}")
             return
         emit("md_init", "", status)
         if all(status.get(k, False) for k in REQUIRED_MODELS):
@@ -1972,9 +2015,11 @@ def main() -> None:
         def _grab() -> None:
             # 调试用：确认每页内容有没有超出可视高度（超了就会出现滚动条）
             if os.environ.get("JIANPU_DEBUG_SCROLL") == "1":
-                for index, area in enumerate(window.findChildren(QScrollArea)):
+                for area in window.findChildren(QScrollArea):
+                    if not area.isVisible():
+                        continue
                     bar = area.verticalScrollBar()
-                    print(f"page{index} scroll max={bar.maximum()}", flush=True)
+                    print(f"visible page: scroll max={bar.maximum()}", flush=True)
             window.grab().save(str(shot))
             app.quit()
 
