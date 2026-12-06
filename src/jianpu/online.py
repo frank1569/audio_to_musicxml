@@ -29,9 +29,26 @@ from pathlib import Path
 
 from .paths import app_data_root
 
-# 用桌面版 Chrome 的 UA：移动端 UA 拿到的详情接口字段更少，且更容易触发风控
-UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36")
+# 用桌面版 Chrome 的 UA：移动端 UA 拿到的详情接口字段更少，且更容易触发风控。
+# UA 必须和实际运行平台一致——抖音会核对 UA 与浏览器指纹，用 Mac UA 跑在
+# Windows 上会被判定为伪造，详情接口只返回空 body（界面表现就是「解析失败」）。
+_MAC_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+           "(KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36")
+_WIN_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+           "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+UA = _WIN_UA if sys.platform == "win32" else _MAC_UA
+
+# 抹掉 Playwright 的自动化指纹，否则抖音对无头浏览器返回空详情或要求滑块验证。
+_STEALTH_JS = """
+Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
+Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
+Object.defineProperty(navigator, 'languages', {get: () => ['zh-CN', 'zh', 'en']});
+window.chrome = {runtime: {}};
+"""
+# 关闭自动化标记：去掉 --enable-automation，浏览器就不会挂上「受自动软件控制」横幅，
+# 也不再暴露 navigator.webdriver 的默认值。
+_LAUNCH_ARGS = ["--disable-blink-features=AutomationControlled"]
+_IGNORE_ARGS = ["--enable-automation"]
 
 PIP_INDEX = "https://mirrors.cloud.tencent.com/pypi/simple/"
 # 浏览器内核：国内镜像优先，官方 CDN 兜底
@@ -309,18 +326,28 @@ def _start_playwright():
         return sync_playwright().start()
 
 
+def _launch_chromium(play):
+    """用反指纹参数启动 Chromium。"""
+    return play.chromium.launch(
+        headless=True,
+        args=_LAUNCH_ARGS,
+        ignore_default_args=_IGNORE_ARGS,
+    )
+
+
 def _detail_via_browser(aweme_id: str) -> dict:
     """打开作品页，截获详情接口的响应。"""
     captured: dict = {}
 
     play = _start_playwright()
-    browser = play.chromium.launch(headless=True)
+    browser = _launch_chromium(play)
     try:
         context = browser.new_context(
             user_agent=UA,
             viewport={"width": 1440, "height": 900},
             locale="zh-CN",
         )
+        context.add_init_script(_STEALTH_JS)
         page = context.new_page()
 
         def on_response(response) -> None:
