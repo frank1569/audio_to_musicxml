@@ -420,7 +420,8 @@ def ensure_runtime(emit, cancel: threading.Event) -> bool:
     if not (runtime_dir / "pyvenv.cfg").is_file():
         emit("rt_progress", "正在创建运行环境…", None)
         result = subprocess.run([uv, "venv", str(runtime_dir)],
-                                capture_output=True, text=True, **spawn_kwargs())
+                                capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", **spawn_kwargs())
         if result.returncode != 0:
             emit("rt_error", result.stderr[-400:])
             return False
@@ -546,7 +547,8 @@ def stream_command(cmd: list[str], env: dict[str, str], emit, cancel: threading.
     emit("log", "$ " + " ".join(str(c) for c in cmd))
     proc = subprocess.Popen(
         [str(c) for c in cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, env=env, bufsize=1, **spawn_kwargs(),
+        text=True, encoding="utf-8", errors="replace", env=env, bufsize=1,
+        **spawn_kwargs(),
     )
     _ACTIVE_PROCS.append(proc)
     assert proc.stdout is not None
@@ -591,7 +593,8 @@ def stream_command(cmd: list[str], env: dict[str, str], emit, cancel: threading.
 
 def model_status(env: dict[str, str]) -> dict[str, bool]:
     result = subprocess.run([python_exe(), "-m", "jianpu.models", "status"], env=env,
-                            capture_output=True, text=True, timeout=180, **spawn_kwargs())
+                            capture_output=True, text=True, encoding="utf-8",
+                            errors="replace", timeout=180, **spawn_kwargs())
     if result.returncode != 0:
         raise RuntimeError(result.stderr[-500:])
     return json.loads(result.stdout.strip().splitlines()[-1])
@@ -602,7 +605,7 @@ def download_models(keys: list[str], env: dict[str, str], emit, cancel: threadin
     proc = subprocess.Popen(
         [python_exe(), "-m", "jianpu.models", "download", *keys],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-        env=env, bufsize=1, **spawn_kwargs(),
+        encoding="utf-8", errors="replace", env=env, bufsize=1, **spawn_kwargs(),
     )
     _ACTIVE_PROCS.append(proc)
     assert proc.stdout is not None
@@ -781,8 +784,8 @@ def run_selftest(target: Path) -> None:
                  "import sys, torch, transformers;"
                  "print(sys.version.split()[0], 'torch', torch.__version__,"
                  "'transformers', transformers.__version__)"],
-                capture_output=True, text=True, timeout=180, env=env,
-                **spawn_kwargs())
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=180, env=env, **spawn_kwargs())
             info["runtime_versions"] = (proc.stdout or proc.stderr).strip()[-300:]
         except Exception as exc:
             info["runtime_versions"] = f"error: {exc}"
@@ -1697,7 +1700,7 @@ def main() -> None:
         if ready:
             online_mark.setText("✓ 已安装")
             online_mark.setStyleSheet(f"color: {ACCENT}; font-weight: bold;")
-            btn_online.setText("重新安装")
+            btn_online.setText("重新下载")
             online_toggle.hide()
         else:
             online_mark.setText("未安装")
@@ -2109,6 +2112,8 @@ def main() -> None:
             if result.get("error"):
                 emit("ol_error", result["error"], None)
                 return
+            if result.get("ready"):
+                emit("ol_ready", "", None)
             emit("ol_finished", "", None)
 
         threading.Thread(target=target, daemon=True).start()
@@ -2327,8 +2332,12 @@ def main() -> None:
         merge_repeats = merge_check.isChecked()
 
         def target() -> None:
-            result = transcribe(audio, bpm, meter, output, analysis_dir, env, emit, cancel,
-                                separate=separate, merge_repeats=merge_repeats)
+            try:
+                result = transcribe(audio, bpm, meter, output, analysis_dir, env, emit, cancel,
+                                    separate=separate, merge_repeats=merge_repeats)
+            except Exception as exc:  # 兜底，避免线程静默失败、界面一直转圈
+                emit("error", f"转谱失败：{exc}", None)
+                return
             if result is not None:
                 last_output.append(result)
                 emit("done", str(result), None)
