@@ -1,8 +1,8 @@
 # 由 packaging/make_win_version.py 生成，请勿手改
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 2, 0, 0),
-    prodvers=(1, 2, 0, 0),
+    filevers=(1, 2, 1, 0),
+    prodvers=(1, 2, 1, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -17,12 +17,12 @@ VSVersionInfo(
           '080404B0',
           [StringStruct('CompanyName', 'Jianpu Assistant'),
            StringStruct('FileDescription', '简谱助手'),
-           StringStruct('FileVersion', '1.2.0'),
+           StringStruct('FileVersion', '1.2.1'),
            StringStruct('InternalName', 'JianpuAssistant'),
            StringStruct('LegalCopyright', 'SheetSage2 / MERT 权重为 CC BY-NC 4.0，仅供非商业使用'),
            StringStruct('OriginalFilename', 'JianpuAssistant.exe'),
            StringStruct('ProductName', '简谱助手'),
-           StringStruct('ProductVersion', '1.2.0')])
+           StringStruct('ProductVersion', '1.2.1')])
       ]),
     VarFileInfo([VarStruct('Translation', [2052, 1200])])
   ]

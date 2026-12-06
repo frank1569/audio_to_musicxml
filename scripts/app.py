@@ -39,8 +39,8 @@ MODEL_HINTS = {
 MODE_FILE = "analysis_mode.json"
 
 # 在线获取音频：可选组件，装好 Playwright 与浏览器内核后才能用
-ONLINE_LABEL = "在线音频"
-ONLINE_HINT = "抖音链接直接取 BGM（可选，需 Playwright 内核，约 150 MB）"
+ONLINE_LABEL = "Playwright 组件"
+ONLINE_HINT = "在线获取音频（抖音链接）用 · 可选，约 150 MB"
 
 BG = "#F7F6F1"
 CARD = "#FFFFFF"
@@ -1205,7 +1205,7 @@ def main() -> None:
     model_marks = {}
     model_btns = {}
     model_ready = {key: False for key in MODEL_KEYS}
-    online_state = {"ready": False, "checked": False}
+    online_state = {"ready": False, "checked": False, "mode": "fetch"}
     for key in MODEL_KEYS:
         row = QHBoxLayout()
         row.setSpacing(10)
@@ -1246,6 +1246,17 @@ def main() -> None:
     online_hint.setObjectName("sub")
     online_row.addWidget(online_hint)
     online_row.addStretch(1)
+    online_toggle = QPushButton("一并安装")
+    online_toggle.setObjectName("toggle")
+    online_toggle.setCheckable(True)
+    online_toggle.setChecked(True)
+    online_toggle.setCursor(Qt.PointingHandCursor)
+    online_toggle.setMinimumWidth(104)
+    online_toggle.setToolTip(
+        "勾上之后，「下载全部模型」会在模型下完后顺带装好 Playwright 与 Chromium 内核。\n"
+        "这只是模型安装这一步的选项；第 3 步的「获取音频」不会自己去装组件。"
+    )
+    online_row.addWidget(online_toggle)
     online_mark = QLabel("未安装")
     online_mark.setStyleSheet(f"color: {MUTED};")
     online_mark.setMinimumWidth(66)
@@ -1254,7 +1265,7 @@ def main() -> None:
     btn_online = QPushButton("安装")
     btn_online.setObjectName("small")
     btn_online.setMinimumWidth(84)
-    btn_online.setToolTip("安装 Playwright 与 Chromium 内核，装好后可在第 3 步粘贴抖音链接直接取 BGM")
+    btn_online.setToolTip("只安装 Playwright 组件，不下载模型")
     online_row.addWidget(btn_online)
     md_cl.addLayout(online_row)
     mdl.addWidget(md_card)
@@ -1312,7 +1323,7 @@ def main() -> None:
     btn_url = QPushButton("获取音频")
     btn_url.setObjectName("small")
     btn_url.setMinimumWidth(96)
-    btn_url.setToolTip("用无 Cookie 的方式打开作品页，取背景音乐（需要先安装在线音频组件）")
+    btn_url.setToolTip("用无 Cookie 的方式打开作品页，取背景音乐（需先在第 2 步安装 Playwright 组件）")
     url_row.addWidget(btn_url)
     al.addLayout(url_row)
 
@@ -1663,15 +1674,23 @@ def main() -> None:
         busy["md"] = value
         for btn in model_btns.values():
             btn.setEnabled(not value)
-        all_ready = all(model_ready[key] for key in REQUIRED_MODELS)
-        btn_md.setEnabled(not value and not all_ready)
         btn_md_cancel.setEnabled(value)
-        btn_md_next.setEnabled(not value and all_ready)
+        btn_md_next.setEnabled(not value and all(model_ready[key] for key in REQUIRED_MODELS))
         btn_online.setEnabled(not value and not busy["ol"])
+        online_toggle.setEnabled(not value and not busy["ol"])
         if value:
             md_bar.setRange(0, 0)
+            btn_md.setEnabled(False)
         else:
             md_bar.setRange(0, 100)
+            refresh_md_action()
+
+    def need_more_install() -> bool:
+        """「下载全部模型」是否还有事可做：必需模型、可选模型、或勾了顺带装的组件。"""
+        all_ready = all(model_ready[key] for key in REQUIRED_MODELS)
+        optional_missing = not model_ready.get("separate")
+        online_missing = online_toggle.isChecked() and not online_state["ready"]
+        return (not all_ready) or optional_missing or online_missing
 
     def refresh_online_state() -> None:
         ready = online_state["ready"]
@@ -1679,11 +1698,21 @@ def main() -> None:
             online_mark.setText("✓ 已安装")
             online_mark.setStyleSheet(f"color: {ACCENT}; font-weight: bold;")
             btn_online.setText("重新安装")
+            online_toggle.hide()
         else:
             online_mark.setText("未安装")
             online_mark.setStyleSheet(f"color: {MUTED};")
             btn_online.setText("安装")
+            online_toggle.show()
+            online_toggle.setText("✓ 一并安装" if online_toggle.isChecked() else "一并安装")
         btn_online.setEnabled(not busy["md"] and not busy["ol"])
+        online_toggle.setEnabled(not busy["md"] and not busy["ol"])
+
+    def refresh_md_action() -> None:
+        """主按钮的文案与可用性随「还有没有要装的东西」变化。"""
+        all_ready = all(model_ready[key] for key in REQUIRED_MODELS)
+        btn_md.setText("下载全部模型" if not all_ready else "补齐可选项")
+        btn_md.setEnabled(not busy["md"] and need_more_install())
 
     def apply_status(status: dict) -> None:
         """按真实检测结果更新每一行的状态、按钮与“下一步”可用性。"""
@@ -1704,15 +1733,18 @@ def main() -> None:
 
         all_ready = all(model_ready[key] for key in REQUIRED_MODELS)
         btn_md_next.setEnabled(all_ready and not busy["md"])
-        btn_md.setEnabled(not all_ready and not busy["md"])
         if busy["md"]:
             return
+        refresh_md_action()
         if all_ready:
             md_bar.setRange(0, 100)
             md_bar.setValue(100)
             md_state.setStyleSheet(f"color: {ACCENT};")
-            optional = "人声分离模型已就绪" if model_ready["separate"] else "人声分离模型未下载（可选）"
-            md_state.setText(f"转谱模型均已就绪，点击下一步继续 · {optional}")
+            parts = ["人声分离模型已就绪" if model_ready["separate"] else "人声分离模型未下载（可选）"]
+            if online_state["checked"]:
+                parts.append("Playwright 组件已就绪" if online_state["ready"]
+                             else "Playwright 组件未安装（可选）")
+            md_state.setText("转谱模型均已就绪，点击下一步继续 · " + "、".join(parts))
         else:
             done = sum(1 for k in REQUIRED_MODELS if model_ready[k])
             md_bar.setRange(0, 100)
@@ -1747,10 +1779,19 @@ def main() -> None:
         btn_url.setEnabled(not value)
         url_edit.setEnabled(not value)
         btn_online.setEnabled(not value and not busy["md"])
+        online_toggle.setEnabled(not value and not busy["md"])
         if value:
+            # 装组件与下模型都是重活，别让两件事同时跑
             btn_start.setEnabled(False)
+            btn_md.setEnabled(False)
+            for btn in model_btns.values():
+                btn.setEnabled(False)
         else:
             refresh_separate_state()
+            for btn in model_btns.values():
+                btn.setEnabled(not busy["md"])
+            if not busy["md"]:
+                refresh_md_action()
 
     # ---------- 队列消息 ----------
     def ui_message(kind: str, a, b) -> None:
@@ -1820,9 +1861,11 @@ def main() -> None:
                     ratio = max(0.0, min(1.0, float(b)))
                 except (TypeError, ValueError):
                     ratio = None
-            url_state.setStyleSheet(f"color: {ACCENT};")
-            url_state.setText(str(a))
-            url_state.show()
+            # 装组件在第 2 步，抓音频在第 3 步：只往当前那一步写提示，别串到另一页
+            if online_state["mode"] == "fetch":
+                url_state.setStyleSheet(f"color: {ACCENT};")
+                url_state.setText(str(a))
+                url_state.show()
             md_state.setStyleSheet(f"color: {ACCENT};")
             md_state.setText(str(a))
             if ratio is None:
@@ -1839,10 +1882,12 @@ def main() -> None:
         elif kind == "ol_finished":
             set_ol_busy(False)
             md_state.setStyleSheet(f"color: {ACCENT};")
-            md_state.setText("在线音频组件已就绪，可在第 3 步粘贴抖音链接")
-            url_state.setStyleSheet(f"color: {ACCENT};")
-            url_state.setText("在线音频组件已就绪")
-            url_state.show()
+            md_state.setText("Playwright 组件已就绪，可在第 3 步粘贴抖音链接取 BGM")
+            refresh_md_action()
+        elif kind == "ol_note":
+            # 顺带装组件失败时只提示，不影响已经下好的模型
+            md_state.setStyleSheet("color: #B4453B;")
+            md_state.setText(str(a))
         elif kind == "ol_audio":
             set_ol_busy(False)
             if a and Path(str(a)).is_file():
@@ -1853,19 +1898,26 @@ def main() -> None:
         elif kind == "ol_error":
             set_ol_busy(False)
             refresh_online_state()
-            url_state.setStyleSheet("color: #B4453B;")
-            url_state.setText(str(a))
-            url_state.show()
+            if online_state["mode"] == "fetch":
+                url_state.setStyleSheet("color: #B4453B;")
+                url_state.setText(str(a))
+                url_state.show()
             md_state.setStyleSheet("color: #B4453B;")
-            md_state.setText("在线获取失败：" + str(a))
+            md_state.setText(("在线获取失败：" if online_state["mode"] == "fetch"
+                              else "组件安装失败：") + str(a))
             if not log_head.isChecked():
                 log_head.setChecked(True)
             QMessageBox.critical(window, "出错了", str(a))
         elif kind == "ol_stop":
             set_ol_busy(False)
-            url_state.setStyleSheet(f"color: {MUTED};")
-            url_state.setText("已取消在线获取")
-            url_state.show()
+            if online_state["mode"] == "fetch":
+                url_state.setStyleSheet(f"color: {MUTED};")
+                url_state.setText("已取消在线获取")
+                url_state.show()
+            else:
+                md_state.setStyleSheet(f"color: {MUTED};")
+                md_state.setText("已取消安装 Playwright 组件")
+            refresh_md_action()
         elif kind == "phase":
             ex_phase.setText(str(a))
             if str(a).startswith("阶段 2"):
@@ -1954,9 +2006,12 @@ def main() -> None:
 
         threading.Thread(target=target, daemon=True).start()
 
-    def start_download(keys: list[str]) -> None:
-        """下载指定模型；结束后按真实文件状态复核，而不是只信退出码。"""
-        if busy["md"] or not keys:
+    def start_download(keys: list[str], with_online: bool = False) -> None:
+        """下载指定模型；结束后按真实文件状态复核，而不是只信退出码。
+
+        with_online=True 时，模型下完后顺带装 Playwright 组件（失败只提示，不影响模型）。
+        """
+        if busy["md"] or (not keys and not with_online):
             return
         cancel.clear()
         log_clear()
@@ -1969,34 +2024,54 @@ def main() -> None:
             if not runtime_python().is_file():
                 emit("dl_error", "运行环境还没装好，请先完成第 1 步", None)
                 return
-            try:
-                ok = download_models(list(keys), env, emit, cancel)
-            except Exception as exc:
-                emit("dl_error", str(exc), None)
-                return
-            if not ok:
+            if keys:
+                try:
+                    ok = download_models(list(keys), env, emit, cancel)
+                except Exception as exc:
+                    emit("dl_error", str(exc), None)
+                    return
+                if not ok:
+                    if cancel.is_set():
+                        emit("dl_stop", "", None)
+                    else:
+                        emit("dl_error", "下载未完成，请重试", None)
+                    return
+            online_note = ""
+            if with_online:
                 if cancel.is_set():
                     emit("dl_stop", "", None)
+                    return
+                online_state["mode"] = "install"
+                emit("ol_stage", "模型已就绪，正在安装 Playwright 组件…", None)
+                try:
+                    result = run_online(["install"], env, emit, cancel)
+                except Exception as exc:  # 兜底，别让组件安装拖垮整批下载
+                    result = {"error": str(exc)}
+                if cancel.is_set():
+                    emit("dl_stop", "", None)
+                    return
+                if result.get("error"):
+                    online_note = "Playwright 组件安装失败：" + str(result["error"])
                 else:
-                    emit("dl_error", "下载未完成，请重试", None)
-                return
+                    emit("ol_ready", "", None)
             try:
                 status = model_status(env)
             except Exception as exc:
                 emit("dl_error", f"下载完成但状态检测失败：{exc}", None)
                 return
             emit("md_status", "", status)
+            if online_note:
+                emit("ol_note", online_note, None)
 
         threading.Thread(target=target, daemon=True).start()
 
     def on_download_models() -> None:
+        with_online = online_toggle.isChecked() and not online_state["ready"]
         missing = [key for key in REQUIRED_MODELS if not model_ready[key]]
-        if missing:
-            start_download(missing)
+        keys = missing or [key for key in MODEL_KEYS if not model_ready[key]]
+        if not keys and not with_online:
             return
-        # 必需模型都齐了，就补齐还没下的可选模型（人声分离）
-        optional = [key for key in MODEL_KEYS if not model_ready[key]]
-        start_download(optional or list(MODEL_KEYS))
+        start_download(keys, with_online)
 
     def on_download_one(key: str) -> None:
         start_download([key])
@@ -2006,43 +2081,59 @@ def main() -> None:
         btn_md_cancel.setEnabled(False)
         md_state.setText("正在取消…")
 
-    def start_online(fetch_target: str | None = None) -> None:
-        """装组件（没装时）并可选地抓一次音频；两步在同一个后台线程里串起来。"""
+    def start_online_install() -> None:
+        """只装 Playwright 组件，不抓音频。"""
         if busy["ol"] or busy["md"]:
             return
         if busy["tx"]:
-            QMessageBox.information(window, BRAND, "正在转谱，等这次结束再获取音频")
+            QMessageBox.information(window, BRAND, "正在转谱，等这次结束再安装")
             return
         cancel.clear()
         log_clear()
-        url_state.setStyleSheet(f"color: {ACCENT};")
-        url_state.setText("准备中…")
-        url_state.show()
+        online_state["mode"] = "install"
         md_state.setStyleSheet(f"color: {ACCENT};")
-        md_state.setText("准备中…")
+        md_state.setText("准备安装 Playwright 组件…")
         set_ol_busy(True)
 
         def target() -> None:
             if not runtime_python().is_file():
                 emit("ol_error", "运行环境还没装好，请先完成第 1 步", None)
                 return
-            result: dict = {}
             try:
-                if not online_state["ready"]:
-                    result = run_online(["install"], env, emit, cancel)
-                    if cancel.is_set():
-                        return
-                    if result.get("error"):
-                        emit("ol_error", result["error"], None)
-                        return
-                    emit("ol_ready", "", None)
-                    if not fetch_target:
-                        emit("ol_finished", "", None)
-                        return
-                if not fetch_target:
-                    emit("ol_finished", "", None)
-                    return
-                result = run_online(["fetch", fetch_target, "--out", str(user_data_root() / "online")],
+                result = run_online(["install"], env, emit, cancel)
+            except Exception as exc:  # 兜底，避免线程静默失败
+                emit("ol_error", str(exc), None)
+                return
+            if cancel.is_set():
+                return
+            if result.get("error"):
+                emit("ol_error", result["error"], None)
+                return
+            emit("ol_finished", "", None)
+
+        threading.Thread(target=target, daemon=True).start()
+
+    def start_fetch(text: str) -> None:
+        """抓一次音频。组件必须已经装好——安装只在第 2 步做，这里不代劳。"""
+        if busy["ol"] or busy["md"] or busy["tx"]:
+            return
+        if not online_state["ready"]:
+            emit("ol_error", "还没有安装 Playwright 组件，请先到第 2 步安装", None)
+            return
+        cancel.clear()
+        log_clear()
+        online_state["mode"] = "fetch"
+        url_state.setStyleSheet(f"color: {ACCENT};")
+        url_state.setText("准备中…")
+        url_state.show()
+        set_ol_busy(True)
+
+        def target() -> None:
+            if not runtime_python().is_file():
+                emit("ol_error", "运行环境还没装好，请先完成第 1 步", None)
+                return
+            try:
+                result = run_online(["fetch", text, "--out", str(user_data_root() / "online")],
                                     env, emit, cancel)
             except Exception as exc:  # 兜底，避免线程静默失败
                 emit("ol_error", str(exc), None)
@@ -2061,7 +2152,7 @@ def main() -> None:
         threading.Thread(target=target, daemon=True).start()
 
     def on_install_online() -> None:
-        start_online(None)
+        start_online_install()
 
     def on_fetch_url() -> None:
         text = url_edit.text().strip()
@@ -2070,19 +2161,25 @@ def main() -> None:
             return
         if busy["ol"]:
             return
+        if busy["tx"]:
+            QMessageBox.information(window, BRAND, "正在转谱，等这次结束再获取音频")
+            return
         if not online_state["ready"]:
+            # 获取音频只管取，不替用户装组件——安装在第 2 步
             box = QMessageBox(window)
-            box.setIcon(QMessageBox.Question)
+            box.setIcon(QMessageBox.Information)
             box.setWindowTitle(BRAND)
-            box.setText("在线获取需要先安装浏览器内核")
+            box.setText("还没有安装 Playwright 组件")
             box.setInformativeText(
-                "组件约 150 MB，只需安装一次，之后可以反复使用。\n现在安装并继续获取这首 BGM 吗？")
-            go = box.addButton("安装并继续", QMessageBox.AcceptRole)
+                "在线获取音频需要第 2 步的「Playwright 组件」（约 150 MB，只需装一次）。\n"
+                "要现在去第 2 步安装吗？装好后再回来点「获取音频」。")
+            go = box.addButton("去第 2 步安装", QMessageBox.AcceptRole)
             box.addButton("取消", QMessageBox.RejectRole)
             box.exec()
-            if box.clickedButton() is not go:
-                return
-        start_online(text)
+            if box.clickedButton() is go:
+                goto(1)
+            return
+        start_fetch(text)
 
     def pick_audio() -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -2260,6 +2357,13 @@ def main() -> None:
     btn_md_cancel.clicked.connect(on_cancel_download)
     btn_md_next.clicked.connect(lambda: goto(2))
     btn_online.clicked.connect(on_install_online)
+
+    def on_online_toggle(checked: bool) -> None:
+        online_toggle.setText("✓ 一并安装" if checked else "一并安装")
+        if not busy["md"]:
+            refresh_md_action()
+
+    online_toggle.toggled.connect(on_online_toggle)
     btn_url.clicked.connect(on_fetch_url)
     url_edit.returnPressed.connect(on_fetch_url)
     for _key, _btn in model_btns.items():
@@ -2301,6 +2405,13 @@ def main() -> None:
         emit("rt_ready", "", None)
         emit("nav", 1, None)
 
+        # 组件状态先探：只查包和内核目录，几百毫秒就能回，别让模型探测把它拖住
+        try:
+            emit("ol_init", "", online_status(env))
+        except Exception as exc:  # noqa: BLE001
+            log_line(f"Playwright 组件状态检测失败：{exc}")
+            emit("ol_init", "", {"ready": False})
+
         # 第 2 步：模型状态
         try:
             status = model_status(env)
@@ -2309,11 +2420,6 @@ def main() -> None:
             log_line(f"模型状态检测失败：{exc}")
             return
         emit("md_init", "", status)
-        try:
-            emit("ol_init", "", online_status(env))
-        except Exception as exc:  # noqa: BLE001
-            log_line(f"在线音频组件状态检测失败：{exc}")
-            emit("ol_init", "", {"ready": False})
         if all(status.get(k, False) for k in REQUIRED_MODELS):
             emit("nav", 2, None)
 
@@ -2350,11 +2456,16 @@ def main() -> None:
         _fn = (lambda: on_download_one(_one)) if _one else on_download_models
         QTimer.singleShot(int(os.environ.get("JIANPU_AUTOSTART_DELAY", "5000")), _fn)
 
+    # 调试用：只跑「模型下完顺带装组件」这一段，便于验证串联（不下模型）
+    if os.environ.get("JIANPU_AUTOSTART") == "2":
+        QTimer.singleShot(int(os.environ.get("JIANPU_AUTOSTART_DELAY", "3000")),
+                          lambda: start_download([], with_online=True))
+
     # 调试用：自动填链接并抓一次音频，便于验证在线获取的进度与结果
     if os.environ.get("JIANPU_AUTOFETCH"):
         def _autofetch() -> None:
             url_edit.setText(os.environ["JIANPU_AUTOFETCH"])
-            start_online(os.environ["JIANPU_AUTOFETCH"])
+            start_fetch(os.environ["JIANPU_AUTOFETCH"])
 
         QTimer.singleShot(int(os.environ.get("JIANPU_AUTOSTART_DELAY", "1500")), _autofetch)
 
@@ -2365,7 +2476,7 @@ def main() -> None:
                 try:
                     emit("ol_init", "", online_status(env))
                 except Exception as exc:  # noqa: BLE001
-                    log_line(f"在线音频组件状态检测失败：{exc}")
+                    log_line(f"Playwright 组件状态检测失败：{exc}")
 
             threading.Thread(target=run, daemon=True).start()
 
