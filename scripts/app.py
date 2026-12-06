@@ -38,6 +38,10 @@ MODEL_HINTS = {
 }
 MODE_FILE = "analysis_mode.json"
 
+# 在线获取音频：可选组件，装好 Playwright 与浏览器内核后才能用
+ONLINE_LABEL = "在线音频"
+ONLINE_HINT = "抖音链接直接取 BGM（可选，需 Playwright 内核，约 150 MB）"
+
 BG = "#F7F6F1"
 CARD = "#FFFFFF"
 ACCENT = "#3A6B5C"
@@ -637,6 +641,68 @@ def download_models(keys: list[str], env: dict[str, str], emit, cancel: threadin
             _ACTIVE_PROCS.remove(proc)
 
 
+def online_status(env: dict[str, str]) -> dict:
+    """查询在线获取组件是否装好（Playwright 包 + 对应版本的浏览器内核）。"""
+    result = subprocess.run([python_exe(), "-m", "jianpu.online", "status"], env=env,
+                            capture_output=True, text=True, encoding="utf-8",
+                            errors="replace", timeout=120, **spawn_kwargs())
+    for line in reversed((result.stdout or "").strip().splitlines()):
+        if not line.startswith("{"):
+            continue
+        try:
+            return json.loads(line)
+        except ValueError:
+            continue
+    raise RuntimeError((result.stderr or result.stdout or "状态检测失败")[-300:])
+
+
+def run_online(args: list[str], env: dict[str, str], emit, cancel: threading.Event) -> dict:
+    """跑 jianpu.online 的子命令，把 JSON 进度回流；返回最后一条结果。"""
+    proc = subprocess.Popen([python_exe(), "-m", "jianpu.online", *args],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                            encoding="utf-8", errors="replace",
+                            env=env, bufsize=1, **spawn_kwargs())
+    _ACTIVE_PROCS.append(proc)
+    payload: dict = {}
+    rc = 0
+    assert proc.stdout is not None
+    try:
+        for line in proc.stdout:
+            if cancel.is_set():
+                _terminate_process(proc)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                emit("ol_stop", "", None)
+                return {}
+            line = line.rstrip()
+            if not line:
+                continue
+            if line.startswith("{"):
+                try:
+                    data = json.loads(line)
+                except ValueError:
+                    data = None
+                if isinstance(data, dict):
+                    if data.get("error"):
+                        payload["error"] = str(data["error"])
+                        continue
+                    if data.get("stage"):
+                        emit("ol_stage", str(data["stage"]), data.get("ratio"))
+                        continue
+                    payload.update(data)
+                    continue
+            emit("log", line)
+        rc = proc.wait()
+    finally:
+        if proc in _ACTIVE_PROCS:
+            _ACTIVE_PROCS.remove(proc)
+    if rc != 0 and not payload.get("error"):
+        payload["error"] = f"在线获取失败（退出码 {rc}），请查看日志"
+    return payload
+
+
 def transcribe(audio: Path, bpm: float | None, meter: str, output: Path,
                analysis_dir: Path, env: dict[str, str], emit, cancel: threading.Event,
                separate: bool = False, merge_repeats: bool = False) -> Path | None:
@@ -1139,6 +1205,7 @@ def main() -> None:
     model_marks = {}
     model_btns = {}
     model_ready = {key: False for key in MODEL_KEYS}
+    online_state = {"ready": False, "checked": False}
     for key in MODEL_KEYS:
         row = QHBoxLayout()
         row.setSpacing(10)
@@ -1162,6 +1229,34 @@ def main() -> None:
         model_btns[key] = btn
         row.addWidget(btn)
         md_cl.addLayout(row)
+
+    online_divider = QFrame()
+    online_divider.setFrameShape(QFrame.HLine)
+    online_divider.setFixedHeight(1)
+    online_divider.setStyleSheet(f"background: {LINE}; border: none;")
+    md_cl.addWidget(online_divider)
+
+    online_row = QHBoxLayout()
+    online_row.setSpacing(10)
+    online_name = QLabel(ONLINE_LABEL)
+    online_name.setStyleSheet("font-weight: bold;")
+    online_name.setMinimumWidth(88)
+    online_row.addWidget(online_name)
+    online_hint = QLabel(ONLINE_HINT)
+    online_hint.setObjectName("sub")
+    online_row.addWidget(online_hint)
+    online_row.addStretch(1)
+    online_mark = QLabel("未安装")
+    online_mark.setStyleSheet(f"color: {MUTED};")
+    online_mark.setMinimumWidth(66)
+    online_mark.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+    online_row.addWidget(online_mark)
+    btn_online = QPushButton("安装")
+    btn_online.setObjectName("small")
+    btn_online.setMinimumWidth(84)
+    btn_online.setToolTip("安装 Playwright 与 Chromium 内核，装好后可在第 3 步粘贴抖音链接直接取 BGM")
+    online_row.addWidget(btn_online)
+    md_cl.addLayout(online_row)
     mdl.addWidget(md_card)
 
     md_bar = QProgressBar()
@@ -1207,6 +1302,25 @@ def main() -> None:
     audio_edit = QLineEdit()
     audio_edit.setPlaceholderText("尚未选择文件")
     al.addWidget(audio_edit)
+
+    url_row = QHBoxLayout()
+    url_row.setSpacing(8)
+    url_edit = QLineEdit()
+    url_edit.setPlaceholderText("或粘贴抖音链接 / 作品 ID，直接从视频里取 BGM")
+    url_edit.setClearButtonEnabled(True)
+    url_row.addWidget(url_edit, 1)
+    btn_url = QPushButton("获取音频")
+    btn_url.setObjectName("small")
+    btn_url.setMinimumWidth(96)
+    btn_url.setToolTip("用无 Cookie 的方式打开作品页，取背景音乐（需要先安装在线音频组件）")
+    url_row.addWidget(btn_url)
+    al.addLayout(url_row)
+
+    url_state = QLabel("")
+    url_state.setObjectName("sub")
+    url_state.setWordWrap(True)
+    url_state.hide()
+    al.addWidget(url_state)
 
     meta_card = QFrame()
     meta_card.setObjectName("card")
@@ -1532,7 +1646,7 @@ def main() -> None:
     log_head.toggled.connect(on_log_toggled)
 
     last_output: list[Path] = []
-    busy = {"rt": False, "md": False, "tx": False}
+    busy = {"rt": False, "md": False, "tx": False, "ol": False}
     # 转谱计时：t0 用来算速度，eta 做平滑，避免数字来回跳
     clock: dict[str, float | None] = {"t0": None, "eta": None}
 
@@ -1553,10 +1667,23 @@ def main() -> None:
         btn_md.setEnabled(not value and not all_ready)
         btn_md_cancel.setEnabled(value)
         btn_md_next.setEnabled(not value and all_ready)
+        btn_online.setEnabled(not value and not busy["ol"])
         if value:
             md_bar.setRange(0, 0)
         else:
             md_bar.setRange(0, 100)
+
+    def refresh_online_state() -> None:
+        ready = online_state["ready"]
+        if ready:
+            online_mark.setText("✓ 已安装")
+            online_mark.setStyleSheet(f"color: {ACCENT}; font-weight: bold;")
+            btn_online.setText("重新安装")
+        else:
+            online_mark.setText("未安装")
+            online_mark.setStyleSheet(f"color: {MUTED};")
+            btn_online.setText("安装")
+        btn_online.setEnabled(not busy["md"] and not busy["ol"])
 
     def apply_status(status: dict) -> None:
         """按真实检测结果更新每一行的状态、按钮与“下一步”可用性。"""
@@ -1595,10 +1722,12 @@ def main() -> None:
             prefix = f"已完成 {done}/{len(REQUIRED_MODELS)} · " if done else ""
             md_state.setText(prefix + "尚未下载：" + "、".join(missing))
         refresh_separate_state()
+        refresh_online_state()
 
     def set_tx_busy(value: bool) -> None:
         busy["tx"] = value
         btn_cancel.setEnabled(value)
+        btn_url.setEnabled(not value and not busy["ol"])
         if value:
             ex_bar.setRange(0, 100)
             ex_bar.setValue(0)
@@ -1612,6 +1741,16 @@ def main() -> None:
             ex_bar.hide()
             ex_pct.hide()
             refresh_cache_state()
+
+    def set_ol_busy(value: bool) -> None:
+        busy["ol"] = value
+        btn_url.setEnabled(not value)
+        url_edit.setEnabled(not value)
+        btn_online.setEnabled(not value and not busy["md"])
+        if value:
+            btn_start.setEnabled(False)
+        else:
+            refresh_separate_state()
 
     # ---------- 队列消息 ----------
     def ui_message(kind: str, a, b) -> None:
@@ -1669,6 +1808,64 @@ def main() -> None:
             apply_status(dict(model_ready))
             md_state.setStyleSheet(f"color: {MUTED};")
             md_state.setText("已取消，可重新下载（支持断点续传）")
+        elif kind == "ol_init":
+            if isinstance(b, dict):
+                online_state["ready"] = bool(b.get("ready"))
+                online_state["checked"] = True
+                refresh_online_state()
+        elif kind == "ol_stage":
+            ratio = None
+            if b is not None:
+                try:
+                    ratio = max(0.0, min(1.0, float(b)))
+                except (TypeError, ValueError):
+                    ratio = None
+            url_state.setStyleSheet(f"color: {ACCENT};")
+            url_state.setText(str(a))
+            url_state.show()
+            md_state.setStyleSheet(f"color: {ACCENT};")
+            md_state.setText(str(a))
+            if ratio is None:
+                md_bar.setRange(0, 0)
+            else:
+                md_bar.setRange(0, 100)
+                md_bar.setValue(int(ratio * 100))
+        elif kind == "ol_ready":
+            online_state["ready"] = True
+            online_state["checked"] = True
+            refresh_online_state()
+            md_bar.setRange(0, 100)
+            md_bar.setValue(100)
+        elif kind == "ol_finished":
+            set_ol_busy(False)
+            md_state.setStyleSheet(f"color: {ACCENT};")
+            md_state.setText("在线音频组件已就绪，可在第 3 步粘贴抖音链接")
+            url_state.setStyleSheet(f"color: {ACCENT};")
+            url_state.setText("在线音频组件已就绪")
+            url_state.show()
+        elif kind == "ol_audio":
+            set_ol_busy(False)
+            if a and Path(str(a)).is_file():
+                use_audio(str(a))
+            url_state.setStyleSheet(f"color: {ACCENT};")
+            url_state.setText(f"已获取音频：{Path(str(a)).name}" if a else "已获取音频")
+            url_state.show()
+        elif kind == "ol_error":
+            set_ol_busy(False)
+            refresh_online_state()
+            url_state.setStyleSheet("color: #B4453B;")
+            url_state.setText(str(a))
+            url_state.show()
+            md_state.setStyleSheet("color: #B4453B;")
+            md_state.setText("在线获取失败：" + str(a))
+            if not log_head.isChecked():
+                log_head.setChecked(True)
+            QMessageBox.critical(window, "出错了", str(a))
+        elif kind == "ol_stop":
+            set_ol_busy(False)
+            url_state.setStyleSheet(f"color: {MUTED};")
+            url_state.setText("已取消在线获取")
+            url_state.show()
         elif kind == "phase":
             ex_phase.setText(str(a))
             if str(a).startswith("阶段 2"):
@@ -1809,6 +2006,84 @@ def main() -> None:
         btn_md_cancel.setEnabled(False)
         md_state.setText("正在取消…")
 
+    def start_online(fetch_target: str | None = None) -> None:
+        """装组件（没装时）并可选地抓一次音频；两步在同一个后台线程里串起来。"""
+        if busy["ol"] or busy["md"]:
+            return
+        if busy["tx"]:
+            QMessageBox.information(window, BRAND, "正在转谱，等这次结束再获取音频")
+            return
+        cancel.clear()
+        log_clear()
+        url_state.setStyleSheet(f"color: {ACCENT};")
+        url_state.setText("准备中…")
+        url_state.show()
+        md_state.setStyleSheet(f"color: {ACCENT};")
+        md_state.setText("准备中…")
+        set_ol_busy(True)
+
+        def target() -> None:
+            if not runtime_python().is_file():
+                emit("ol_error", "运行环境还没装好，请先完成第 1 步", None)
+                return
+            result: dict = {}
+            try:
+                if not online_state["ready"]:
+                    result = run_online(["install"], env, emit, cancel)
+                    if cancel.is_set():
+                        return
+                    if result.get("error"):
+                        emit("ol_error", result["error"], None)
+                        return
+                    emit("ol_ready", "", None)
+                    if not fetch_target:
+                        emit("ol_finished", "", None)
+                        return
+                if not fetch_target:
+                    emit("ol_finished", "", None)
+                    return
+                result = run_online(["fetch", fetch_target, "--out", str(user_data_root() / "online")],
+                                    env, emit, cancel)
+            except Exception as exc:  # 兜底，避免线程静默失败
+                emit("ol_error", str(exc), None)
+                return
+            if cancel.is_set():
+                return
+            if result.get("error"):
+                emit("ol_error", result["error"], None)
+                return
+            audio = result.get("audio")
+            if not audio or not Path(audio).is_file():
+                emit("ol_error", "没有拿到音频文件，请重试", None)
+                return
+            emit("ol_audio", str(audio), result.get("title") or "")
+
+        threading.Thread(target=target, daemon=True).start()
+
+    def on_install_online() -> None:
+        start_online(None)
+
+    def on_fetch_url() -> None:
+        text = url_edit.text().strip()
+        if not text:
+            QMessageBox.information(window, BRAND, "先粘贴抖音链接或作品 ID")
+            return
+        if busy["ol"]:
+            return
+        if not online_state["ready"]:
+            box = QMessageBox(window)
+            box.setIcon(QMessageBox.Question)
+            box.setWindowTitle(BRAND)
+            box.setText("在线获取需要先安装浏览器内核")
+            box.setInformativeText(
+                "组件约 150 MB，只需安装一次，之后可以反复使用。\n现在安装并继续获取这首 BGM 吗？")
+            go = box.addButton("安装并继续", QMessageBox.AcceptRole)
+            box.addButton("取消", QMessageBox.RejectRole)
+            box.exec()
+            if box.clickedButton() is not go:
+                return
+        start_online(text)
+
     def pick_audio() -> None:
         path, _ = QFileDialog.getOpenFileName(
             window, "选择音频", "", "音频文件 (*.mp3 *.wav *.m4a *.aac *.flac);;所有文件 (*.*)")
@@ -1816,6 +2091,7 @@ def main() -> None:
             use_audio(path)
 
     def use_audio(path: str) -> None:
+        url_state.hide()
         audio_edit.setText(path)
         drop.text.setText(Path(path).name)
         drop.hint.setText("已选择，可重新拖入替换")
@@ -1983,6 +2259,9 @@ def main() -> None:
     btn_md.clicked.connect(on_download_models)
     btn_md_cancel.clicked.connect(on_cancel_download)
     btn_md_next.clicked.connect(lambda: goto(2))
+    btn_online.clicked.connect(on_install_online)
+    btn_url.clicked.connect(on_fetch_url)
+    url_edit.returnPressed.connect(on_fetch_url)
     for _key, _btn in model_btns.items():
         _btn.clicked.connect(lambda _checked=False, k=_key: on_download_one(k))
     drop.clicked.connect(pick_audio)
@@ -2030,6 +2309,11 @@ def main() -> None:
             log_line(f"模型状态检测失败：{exc}")
             return
         emit("md_init", "", status)
+        try:
+            emit("ol_init", "", online_status(env))
+        except Exception as exc:  # noqa: BLE001
+            log_line(f"在线音频组件状态检测失败：{exc}")
+            emit("ol_init", "", {"ready": False})
         if all(status.get(k, False) for k in REQUIRED_MODELS):
             emit("nav", 2, None)
 
@@ -2065,6 +2349,27 @@ def main() -> None:
         _one = os.environ.get("JIANPU_AUTOSTART_KEY")
         _fn = (lambda: on_download_one(_one)) if _one else on_download_models
         QTimer.singleShot(int(os.environ.get("JIANPU_AUTOSTART_DELAY", "5000")), _fn)
+
+    # 调试用：自动填链接并抓一次音频，便于验证在线获取的进度与结果
+    if os.environ.get("JIANPU_AUTOFETCH"):
+        def _autofetch() -> None:
+            url_edit.setText(os.environ["JIANPU_AUTOFETCH"])
+            start_online(os.environ["JIANPU_AUTOFETCH"])
+
+        QTimer.singleShot(int(os.environ.get("JIANPU_AUTOSTART_DELAY", "1500")), _autofetch)
+
+    # 调试用：强制跳到某一步时也探一次在线组件状态，便于截图核对标记
+    if os.environ.get("JIANPU_OL_PROBE") == "1":
+        def _probe() -> None:
+            def run() -> None:
+                try:
+                    emit("ol_init", "", online_status(env))
+                except Exception as exc:  # noqa: BLE001
+                    log_line(f"在线音频组件状态检测失败：{exc}")
+
+            threading.Thread(target=run, daemon=True).start()
+
+        QTimer.singleShot(600, _probe)
 
     if shot is not None:
         def _grab() -> None:

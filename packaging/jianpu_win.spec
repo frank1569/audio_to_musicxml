@@ -53,6 +53,7 @@ a = Analysis(
         "jianpu.engines",
         "jianpu.pipeline",
         "jianpu.musicxml",
+        "jianpu.online",
         "jianpu.merge",
         "jianpu.beatgrid",
         "jianpu.separate",

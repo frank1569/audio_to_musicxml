@@ -58,6 +58,7 @@ a = Analysis(
         "jianpu.engines",
         "jianpu.pipeline",
         "jianpu.musicxml",
+        "jianpu.online",
         "PySide6.QtCore",
         "PySide6.QtGui",
         "PySide6.QtWidgets",
