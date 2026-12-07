@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "jianpu"
-version = "1.2.2"
+version = "1.2.3"
 description = "简谱助手：本地音频转谱与 MusicXML 导出工具"
 readme = "README.md"
 requires-python = ">=3.11,<3.13"

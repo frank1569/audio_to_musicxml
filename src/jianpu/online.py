@@ -1,8 +1,18 @@
-"""在线音频获取：从抖音链接提取作品背景音乐（BGM）。
+"""在线音频获取：从抖音 / 快手 / 小红书链接提取音频。
 
-只依赖公开视频页，不需要登录 Cookie：用 Playwright 打开作品页，
-截获页面自己发出的 `/aweme/v1/web/aweme/detail/` 响应，从中取
-`music.play_url`，再把这个音频下载到本地交给转谱流程。
+只依赖公开页面，不需要登录 Cookie，用 Playwright 打开作品页后：
+
+- 抖音：截获页面自己发出的 `/aweme/v1/web/aweme/detail/` 响应，取
+  `music.play_url`，直接就是 mp3，下载即可。
+- 快手：详情接口对未登录的无头浏览器一律要滑块验证，但**移动端分享页**
+  （`m.chenzhongtech.com/fw/photo/…`）会把 mp4 直链写在页面里，用手机 UA
+  打开就能拿到。
+- 小红书：先访问一次首页拿访客 cookie，再打开笔记页，从
+  `window.__INITIAL_STATE__.note.noteDetailMap` 里取 `video.media.stream`
+  的 `masterUrl`。不先拿 cookie 会直接跳登录页。
+
+快手和小红书都没有独立的 BGM 文件，只能取到整段视频，所以拿到地址后用
+PyAV 远程解码音轨、转成 mp3 落盘（不把整段视频存下来）。
 
 Playwright 与浏览器内核属于可选组件，装不装由用户决定，
 所以这里把「检测 / 安装 / 抓取」拆成三个子命令，由界面按需调用：
@@ -15,6 +25,7 @@ Playwright 与浏览器内核属于可选组件，装不装由用户决定，
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
 import json
 import os
@@ -24,6 +35,7 @@ import shutil
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -70,6 +82,60 @@ _ID_PATTERNS = (
     re.compile(r"^\s*(\d{6,})\s*$"),
 )
 _URL_RE = re.compile(r"https?://[^\s，,。、；;\"'<>]+")
+
+# 站点识别：按域名判断，裸数字 ID 只当抖音作品 ID
+SITE_DOUYIN = "douyin"
+SITE_KUAISHOU = "kuaishou"
+SITE_XHS = "xiaohongshu"
+
+_SITE_HOSTS = (
+    (SITE_XHS, re.compile(r"(?:^|\.)(?:xiaohongshu\.com|rednote\.com|xhslink\.(?:com|cn))$", re.I)),
+    (SITE_KUAISHOU, re.compile(
+        r"(?:^|\.)(?:kuaishou\.com|kwai\.com|chenzhongtech\.com|gifshow\.com)$", re.I)),
+    (SITE_DOUYIN, re.compile(r"(?:^|\.)(?:douyin\.com|iesdouyin\.com)$", re.I)),
+)
+
+# 快手：只有移动端分享页会给出 mp4 直链，桌面版详情接口一律要滑块验证
+_MOBILE_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) "
+              "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 "
+              "Mobile/15E148 Safari/604.1")
+_MP4_RE = re.compile(r"https?://[^\s\"'<>\\]{16,400}?\.mp4[^\s\"'<>\\]*")
+
+# 小红书笔记详情：__INITIAL_STATE__ 是 Vue 响应式对象，整体 JSON.stringify 会
+# 因为循环引用抛错，只能按字段取。
+_XHS_NOTE_JS = """() => {
+  const state = window.__INITIAL_STATE__ || {};
+  const map = (state.note && state.note.noteDetailMap) || {};
+  let note = null;
+  for (const key of Object.keys(map)) {
+    const item = map[key];
+    if (item && item.note) { note = item.note; break; }
+  }
+  if (!note) return JSON.stringify({ok: false});
+  const out = {
+    ok: true,
+    type: note.type || '',
+    title: note.title || '',
+    desc: (note.desc || '').slice(0, 200),
+    author: (note.user && note.user.nickname) || '',
+    urls: [],
+  };
+  const video = note.video || null;
+  if (video) {
+    const stream = (video.media && video.media.stream) || {};
+    const picked = [];
+    for (const codec of Object.keys(stream)) {
+      for (const item of (stream[codec] || [])) {
+        if (item && item.masterUrl) {
+          picked.push({url: item.masterUrl, size: (item.width || 0) * (item.height || 0)});
+        }
+      }
+    }
+    picked.sort((a, b) => a.size - b.size);
+    out.urls = picked.map((item) => item.url);
+  }
+  return JSON.stringify(out);
+}"""
 
 
 class OnlineError(RuntimeError):
@@ -336,6 +402,20 @@ def resolve_id(text: str) -> str:
     return found
 
 
+def detect_site(text: str) -> tuple[str, str | None]:
+    """按域名判断链接属于哪个站点；没有链接时把裸数字当抖音作品 ID。"""
+    url = _first_url(text)
+    if url:
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+        for site, pattern in _SITE_HOSTS:
+            if pattern.search(host):
+                return site, url
+        raise OnlineError("目前只支持抖音、快手、小红书的链接")
+    if parse_aweme_id(text):
+        return SITE_DOUYIN, None
+    raise OnlineError("没能从输入里找到链接，请粘贴完整的作品链接")
+
+
 # ---------- 抓取 ----------
 
 
@@ -364,26 +444,44 @@ def _launch_chromium(play):
     )
 
 
-def _detail_via_browser(aweme_id: str) -> dict:
-    """打开作品页，截获详情接口的响应。"""
-    captured: dict = {}
+@contextlib.contextmanager
+def _browser_page(mobile: bool = False):
+    """开一个反指纹的浏览器页，退出时自动收干净。
 
+    快手只认移动端分享页，所以要能切换成手机 UA + 触屏视口。
+    """
     play = _start_playwright()
     browser = _launch_chromium(play)
     try:
         # UA 里的 Chrome 版本用真实内核版本，避免和 sec-ch-ua 自相矛盾
         major = str(getattr(browser, "version", "") or "").split(".")[0]
-        ua = user_agent(major or None)
-        context = browser.new_context(
-            user_agent=ua,
-            viewport={"width": 1440, "height": 900},
-            locale="zh-CN",
-            timezone_id="Asia/Shanghai",
-            extra_http_headers={"Accept-Language": "zh-CN,zh;q=0.9"},
-        )
+        options: dict = {
+            "locale": "zh-CN",
+            "timezone_id": "Asia/Shanghai",
+            "extra_http_headers": {"Accept-Language": "zh-CN,zh;q=0.9"},
+        }
+        if mobile:
+            options.update(viewport={"width": 390, "height": 844},
+                           is_mobile=True, has_touch=True,
+                           user_agent=_MOBILE_UA)
+        else:
+            options.update(viewport={"width": 1440, "height": 900},
+                           user_agent=user_agent(major or None))
+        context = browser.new_context(**options)
         context.add_init_script(_STEALTH_JS)
-        page = context.new_page()
+        yield context.new_page()
+    finally:
+        try:
+            browser.close()
+        finally:
+            play.stop()
 
+
+def _detail_via_browser(aweme_id: str) -> dict:
+    """打开作品页，截获详情接口的响应。"""
+    captured: dict = {}
+
+    with _browser_page() as page:
         def on_response(response) -> None:
             if captured.get("detail") or DETAIL_PATH not in response.url:
                 return
@@ -414,11 +512,6 @@ def _detail_via_browser(aweme_id: str) -> dict:
             if "verify" in final_url or "captcha" in final_url:
                 raise OnlineError("抖音要求人机验证，请稍后重试，或改用本地音频文件")
             raise OnlineError("没拿到作品数据：链接可能已失效，或抖音限制了这台机器的访问")
-    finally:
-        try:
-            browser.close()
-        finally:
-            play.stop()
 
     return captured["detail"]
 
@@ -481,11 +574,173 @@ def _download(urls: list[str], target: Path) -> Path:
     raise OnlineError(f"BGM 下载失败：{last}")
 
 
-def fetch(text: str, out_dir: Path | None = None) -> dict:
-    info = status()
-    if not info["ready"]:
-        raise OnlineError("还没有安装浏览器内核，请先安装在线获取组件")
+# 快手移动分享页没有 og:title，文案和作者在 .work-info 里；
+# 桌面版链接用手机 UA 打开时不带这块结构，退用 document.title（那里就是文案）。
+_KS_META_JS = """() => {
+  const pick = (sel) => {
+    const el = document.querySelector(sel);
+    return el ? (el.innerText || el.textContent || '').trim() : '';
+  };
+  let desc = pick('.work-info .desc').replace(/\\s+/g, ' ');
+  if (!desc) {
+    const title = (document.title || '').trim();
+    if (title && !['快手', '短视频-快手', '快手短视频'].includes(title)) desc = title;
+  }
+  return JSON.stringify({desc, author: pick('.work-info .author .txt')});
+}"""
 
+
+def _kuaishou_media(url: str) -> dict:
+    """移动端分享页会直接给出 mp4 直链，桌面版详情接口则要滑块验证。"""
+    # 桌面版作品页（/short-video/…）用手机 UA 打开要么跳验证码，要么只给推荐流的
+    # 视频，抓到的可能是别人的作品，所以直接挡掉，让用户改用分享短链。
+    if re.search(r"kuaishou\.com/short-video/", url):
+        raise OnlineError(
+            "快手请用 App 里「分享 → 复制链接」得到的短链（v.kuaishou.com/…），"
+            "网页版作品链接拿不到视频"
+        )
+
+    captured: list[str] = []
+    desc = ""
+    author = ""
+    with _browser_page(mobile=True) as page:
+        def on_response(response) -> None:
+            ctype = (response.headers or {}).get("content-type", "")
+            if "video/mp4" in ctype and response.url not in captured:
+                captured.append(response.url)
+
+        page.on("response", on_response)
+        emit("正在打开作品页…", 0.15)
+        page.goto(url, wait_until="domcontentloaded", timeout=PAGE_TIMEOUT_MS)
+
+        waited = 0
+        while waited < 15 and not captured:
+            page.wait_for_timeout(1000)
+            waited += 1
+        if not captured:
+            # 播放器没起来时，直链也常常已经写在 HTML 里了
+            for found in _MP4_RE.findall(page.content()):
+                if found not in captured:
+                    captured.append(found)
+        if not captured:
+            raise OnlineError("没拿到视频：这条作品可能是图文，或需要登录才能看")
+        try:
+            meta = json.loads(page.evaluate(_KS_META_JS))
+        except Exception:  # noqa: BLE001
+            meta = {}
+        desc = (meta.get("desc") or "").strip()
+        author = (meta.get("author") or "").strip()
+
+    return {"urls": captured[:4], "title": desc, "desc": desc, "author": author}
+
+
+def _xhs_note(url: str) -> dict:
+    """先拿访客 cookie 再开笔记页，详情在 __INITIAL_STATE__ 里。"""
+    data: dict = {}
+    with _browser_page() as page:
+        # 不先访问首页就拿不到访客 cookie，笔记页会直接 302 到登录页
+        emit("正在准备访问…", 0.1)
+        try:
+            page.goto("https://www.xiaohongshu.com/explore",
+                      wait_until="domcontentloaded", timeout=PAGE_TIMEOUT_MS)
+            page.wait_for_timeout(2500)
+        except Exception:  # noqa: BLE001
+            pass
+
+        emit("正在打开笔记页…", 0.2)
+        page.goto(url, wait_until="domcontentloaded", timeout=PAGE_TIMEOUT_MS)
+
+        waited = 0
+        while waited < 20:
+            page.wait_for_timeout(1000)
+            waited += 1
+            try:
+                data = json.loads(page.evaluate(_XHS_NOTE_JS))
+            except Exception:  # noqa: BLE001
+                data = {}
+            if data.get("ok") and data.get("urls"):
+                break
+
+        if not data.get("ok"):
+            final_url = page.url
+            if "login" in final_url or "404" in final_url or "error" in final_url:
+                raise OnlineError("小红书要求登录后才能看这条笔记，或链接已失效"
+                                  "（小红书分享链接有效期很短，建议重新复制）")
+            raise OnlineError("没拿到笔记数据：链接可能已失效，或小红书限制了这台机器的访问")
+        if not data.get("urls"):
+            raise OnlineError("这条笔记是图文，没有可提取的音频")
+
+    return data
+
+
+# ---------- 音轨提取 ----------
+
+
+def _transcode_to_mp3(url: str, target: Path, referer: str) -> float:
+    """远程解码音轨写成 mp3，不把整段视频落到磁盘。返回时长（秒）。"""
+    try:
+        import av
+    except Exception as exc:  # noqa: BLE001
+        raise OnlineError("缺少音频解码组件（PyAV），请重新安装运行环境") from exc
+
+    headers = f"User-Agent: {user_agent()}\r\nReferer: {referer}\r\n"
+    part = target.with_suffix(target.suffix + ".part")
+    emit("正在提取音轨…", 0.45)
+    with av.open(url, options={"headers": headers}) as source:
+        audio = next((item for item in source.streams if item.type == "audio"), None)
+        if audio is None:
+            raise RuntimeError("视频里没有音频轨道")
+        rate = audio.codec_context.sample_rate or 44100
+        channels = audio.codec_context.channels or 2
+        total = float(source.duration or 0) / 1e6
+
+        with av.open(str(part), "w", format="mp3") as sink:
+            out = sink.add_stream("libmp3lame", rate=rate)
+            out.bit_rate = 192000
+            resampler = av.AudioResampler(
+                format="s16", layout="stereo" if channels >= 2 else "mono", rate=rate)
+            done = 0
+            for frame in source.decode(audio):
+                done += frame.samples
+                for item in resampler.resample(frame):
+                    for packet in out.encode(item):
+                        sink.mux(packet)
+                if total:
+                    emit("正在提取音轨…", 0.45 + 0.45 * min(1.0, done / (total * rate)))
+            for item in resampler.resample(None):
+                for packet in out.encode(item):
+                    sink.mux(packet)
+            for packet in out.encode(None):
+                sink.mux(packet)
+    part.replace(target)
+    return round(done / rate, 1) if rate else 0.0
+
+
+def _video_to_mp3(urls: list[str], target: Path, referer: str) -> tuple[Path, float]:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    last: Exception | None = None
+    for index, url in enumerate(urls[:4]):
+        try:
+            return target, _transcode_to_mp3(url, target, referer)
+        except OnlineError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            if index + 1 < len(urls):
+                emit(f"第 {index + 1} 个音源不可用，换下一个…")
+    raise OnlineError(f"音频提取失败：{last}")
+
+
+def _unique_path(folder: Path, name: str, suffix: str) -> Path:
+    target = folder / f"{name}{suffix}"
+    counter = 2
+    while target.exists():
+        target = folder / f"{name} ({counter}){suffix}"
+        counter += 1
+    return target
+
+
+def _fetch_douyin(text: str, out_dir: Path | None) -> dict:
     aweme_id = resolve_id(text)
     emit("正在获取作品信息…", 0.05)
 
@@ -505,11 +760,7 @@ def fetch(text: str, out_dir: Path | None = None) -> dict:
     folder = out_dir or online_dir()
     folder.mkdir(parents=True, exist_ok=True)
     name = _safe_name(f"{label} - {author}" if author and author not in label else label, aweme_id)
-    target = folder / f"{name}.mp3"
-    counter = 2
-    while target.exists():
-        target = folder / f"{name} ({counter}).mp3"
-        counter += 1
+    target = _unique_path(folder, name, ".mp3")
 
     _download(urls, target)
     emit("完成", 1.0)
@@ -520,6 +771,51 @@ def fetch(text: str, out_dir: Path | None = None) -> dict:
         "music_author": music.get("author") or "",
         "duration": music.get("duration") or 0,
     }
+
+
+def _fetch_video_site(meta: dict, out_dir: Path | None, referer: str, fallback: str) -> dict:
+    """快手 / 小红书：拿到视频地址后抽音轨。"""
+    urls = meta.get("urls") or []
+    if not urls:
+        raise OnlineError("没拿到可下载的视频地址")
+
+    title = (meta.get("title") or "").strip()
+    desc = (meta.get("desc") or "").strip()
+    author = (meta.get("author") or "").strip()
+    label = title or desc or fallback
+    emit(f"作品：{(desc or title)[:40] or fallback}")
+
+    folder = out_dir or online_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    name = _safe_name(f"{label} - {author}" if author and author not in label else label, fallback)
+    target = _unique_path(folder, name, ".mp3")
+
+    _, seconds = _video_to_mp3(urls, target, referer)
+    emit("完成", 1.0)
+    return {
+        "audio": str(target),
+        "title": label,
+        "author": author,
+        "music_author": "",
+        "duration": round(seconds),
+    }
+
+
+def fetch(text: str, out_dir: Path | None = None) -> dict:
+    info = status()
+    if not info["ready"]:
+        raise OnlineError("还没有安装浏览器内核，请先安装在线获取组件")
+
+    site, url = detect_site(text)
+    if site == SITE_DOUYIN:
+        return _fetch_douyin(text, out_dir)
+    if not url:
+        raise OnlineError("请粘贴完整的分享链接")
+    if site == SITE_KUAISHOU:
+        return _fetch_video_site(_kuaishou_media(url), out_dir,
+                                 "https://www.kuaishou.com/", "kuaishou")
+    return _fetch_video_site(_xhs_note(url), out_dir,
+                             "https://www.xiaohongshu.com/", "xiaohongshu")
 
 
 # ---------- 命令行 ----------
@@ -533,7 +829,7 @@ def main(argv: list[str] | None = None) -> int:
             except Exception:  # noqa: BLE001
                 pass
 
-    parser = argparse.ArgumentParser(description="在线音频获取（抖音 BGM）")
+    parser = argparse.ArgumentParser(description="在线音频获取（抖音 / 快手 / 小红书）")
     parser.add_argument("command", choices=("status", "install", "fetch"))
     parser.add_argument("target", nargs="?", default="", help="链接、分享文案或作品 ID")
     parser.add_argument("--out", default="", help="音频保存目录")

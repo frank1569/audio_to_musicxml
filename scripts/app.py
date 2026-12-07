@@ -40,7 +40,7 @@ MODE_FILE = "analysis_mode.json"
 
 # 在线获取音频：可选组件，装好 Playwright 与浏览器内核后才能用
 ONLINE_LABEL = "Playwright 组件"
-ONLINE_HINT = "在线获取音频（抖音链接）用 · 可选，约 150 MB"
+ONLINE_HINT = "在线获取音频（抖音 / 快手 / 小红书）用 · 可选，约 150 MB"
 
 BG = "#F7F6F1"
 CARD = "#FFFFFF"
@@ -1320,7 +1320,7 @@ def main() -> None:
     url_row = QHBoxLayout()
     url_row.setSpacing(8)
     url_edit = QLineEdit()
-    url_edit.setPlaceholderText("或粘贴抖音链接 / 作品 ID，直接从视频里取 BGM")
+    url_edit.setPlaceholderText("或粘贴抖音 / 快手 / 小红书链接，直接从视频里取音频")
     url_edit.setClearButtonEnabled(True)
     url_row.addWidget(url_edit, 1)
     btn_url = QPushButton("获取音频")
@@ -1885,7 +1885,7 @@ def main() -> None:
         elif kind == "ol_finished":
             set_ol_busy(False)
             md_state.setStyleSheet(f"color: {ACCENT};")
-            md_state.setText("Playwright 组件已就绪，可在第 3 步粘贴抖音链接取 BGM")
+            md_state.setText("Playwright 组件已就绪，可在第 3 步粘贴抖音 / 快手 / 小红书链接取音频")
             refresh_md_action()
         elif kind == "ol_note":
             # 顺带装组件失败时只提示，不影响已经下好的模型
@@ -2162,7 +2162,7 @@ def main() -> None:
     def on_fetch_url() -> None:
         text = url_edit.text().strip()
         if not text:
-            QMessageBox.information(window, BRAND, "先粘贴抖音链接或作品 ID")
+            QMessageBox.information(window, BRAND, "先粘贴抖音 / 快手 / 小红书链接")
             return
         if busy["ol"]:
             return
