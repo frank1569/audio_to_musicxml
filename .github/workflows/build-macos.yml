@@ -51,7 +51,12 @@ jobs:
 
       - name: Build app and dmg
         # BUILD_PY 必须是绝对路径：脚本会用 [ -x ] 判断构建环境是否存在
-        run: BUILD_PY="$(command -v python)" bash packaging/build_mac.sh
+        run: |
+          BUILD_PY="$(command -v python)" bash packaging/build_mac.sh
+          # 把包体构成打进日志，方便和本地构建比对有没有少收依赖
+          echo "== 包体构成 =="
+          du -sh "dist_lite/简谱助手.app"
+          du -sh "dist_lite/简谱助手.app/Contents/Frameworks"/* 2>/dev/null | sort -rh | head -8
 
       - name: Rename and verify dmg
         run: |
