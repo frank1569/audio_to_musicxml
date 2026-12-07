@@ -43,9 +43,11 @@ jobs:
       - name: Read version
         run: |
           VERSION=$(python -c "import sys; sys.path.insert(0, 'src'); import jianpu; print(jianpu.__version__)")
+          # 和 Windows 资产（-x64）保持同一套后缀
+          ARCH=$(uname -m | sed 's/x86_64/x64/')
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "ARCH=$(uname -m)" >> "$GITHUB_ENV"
-          echo "版本 $VERSION / 架构 $(uname -m)"
+          echo "ARCH=$ARCH" >> "$GITHUB_ENV"
+          echo "版本 $VERSION / 架构 $ARCH"
 
       - name: Build app and dmg
         # BUILD_PY 必须是绝对路径：脚本会用 [ -x ] 判断构建环境是否存在
