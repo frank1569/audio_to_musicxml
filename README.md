@@ -72,6 +72,8 @@ python3 -m venv .buildenv
 
 产物在 `dist_lite/`：`简谱助手.app` 与 `简谱助手.dmg`。
 
+也可以在 GitHub Actions 里手动跑 `Build macOS dmg`（默认 `macos-15-intel`，出 x86_64 包，和现有 `runtime-macos.tar.gz` 架构一致），产物会挂到滚动 Release `mac-latest`；打 `v*` tag 时则挂到该 tag 的 Release。
+
 图标源文件是 `resources/icon.svg`（简谱数字 1 2 3 + 减时线 + 高音点），改完运行 `packaging/make_icon.py` 生成 `icon.icns` / `icon.ico` / `icon.png`；安装窗口的背景与布局在 `packaging/make_dmg_background.py` 与 `packaging/dmg_settings.py`。`dmgbuild` 用 1.6.x：2.0 依赖 macOS 13 才有的 `diskutil image`，在 macOS 12 上会失败。
 
 打包后自检（不打开界面，直接输出运行环境与模型状态；加 `JIANPU_SELFTEST_PREPARE=1` 会真实走一遍下载安装）：

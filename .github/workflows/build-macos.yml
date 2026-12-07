@@ -1,0 +1,103 @@
+name: Build macOS dmg
+
+# 出 macOS 安装包：手动触发挂到滚动 Release（mac-latest），
+# 打 v* tag 时挂到该 tag 的 Release，和 Windows 工作流保持一致。
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "构建机（x86_64 用 macos-15-intel；arm64 用 macos-15）"
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-15
+        default: macos-15-intel
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    # 默认出 x86_64：现有 runtime-macos.tar.gz 就是 x86_64 的，
+    # Apple 芯片靠 Rosetta 2 运行；要原生 arm64 时手动选 macos-15，
+    # 同时得把 runtime-macos.tar.gz 换成 arm64 版本。
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install build dependencies
+        # 版本和本地打包环境对齐：dmgbuild 2.x 依赖 macOS 13 才有的 diskutil image
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "pyinstaller==6.22.3" "PySide6-Essentials==6.8.3" "dmgbuild==1.6.7"
+
+      - name: Read version
+        run: |
+          VERSION=$(python -c "import sys; sys.path.insert(0, 'src'); import jianpu; print(jianpu.__version__)")
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "ARCH=$(uname -m)" >> "$GITHUB_ENV"
+          echo "版本 $VERSION / 架构 $(uname -m)"
+
+      - name: Build app and dmg
+        # BUILD_PY 必须是绝对路径：脚本会用 [ -x ] 判断构建环境是否存在
+        run: BUILD_PY="$(command -v python)" bash packaging/build_mac.sh
+
+      - name: Rename and verify dmg
+        run: |
+          set -euo pipefail
+          SRC="dist_lite/简谱助手.dmg"
+          OUT="JianpuAssistant-${VERSION}-${ARCH}.dmg"
+          test -f "$SRC"
+          mv "$SRC" "$OUT"
+          hdiutil verify "$OUT"
+          shasum -a 256 "$OUT" | tee "$OUT.sha256"
+          ls -lh "$OUT"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: JianpuAssistant-macos-${{ env.ARCH }}
+          path: |
+            JianpuAssistant-*.dmg
+            JianpuAssistant-*.dmg.sha256
+          retention-days: 14
+
+      - name: Attach dmg to release (tag builds)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            JianpuAssistant-${{ env.VERSION }}-${{ env.ARCH }}.dmg
+            JianpuAssistant-${{ env.VERSION }}-${{ env.ARCH }}.dmg.sha256
+          overwrite_files: true
+
+      # 手动触发时挂到固定的滚动 Release，方便直接下载测试（不受 artifact 14 天过期影响）
+      - name: Attach dmg to rolling release
+        if: github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: mac-latest
+          name: "macOS 最新构建"
+          body: |
+            简谱助手 macOS 版，由 GitHub Actions 自动构建。
+
+            - 版本：${{ env.VERSION }}
+            - 架构：${{ env.ARCH }}（Intel Mac 直接运行；Apple 芯片经 Rosetta 2 运行）
+            - 首次启动会自动下载运行环境，之后按需下载转谱模型，请保持联网
+            - 第 3 步支持粘贴抖音等视频链接直接取 BGM，需在第 2 步安装「Playwright 组件」
+            - 本包为 ad-hoc 签名（未公证），首次打开若被拦，请在访达里右键 → 打开
+
+            提交：${{ github.sha }}
+          files: |
+            JianpuAssistant-${{ env.VERSION }}-${{ env.ARCH }}.dmg
+            JianpuAssistant-${{ env.VERSION }}-${{ env.ARCH }}.dmg.sha256
+          overwrite_files: true

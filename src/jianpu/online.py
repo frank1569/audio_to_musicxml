@@ -32,11 +32,13 @@ from .paths import app_data_root
 # 用桌面版 Chrome 的 UA：移动端 UA 拿到的详情接口字段更少，且更容易触发风控。
 # UA 必须和实际运行平台一致——抖音会核对 UA 与浏览器指纹，用 Mac UA 跑在
 # Windows 上会被判定为伪造，详情接口只返回空 body（界面表现就是「解析失败」）。
-_MAC_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-           "(KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36")
-_WIN_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-           "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-UA = _WIN_UA if sys.platform == "win32" else _MAC_UA
+# 版本号同样要对：UA 写死 154 而内核其实是 136，UA 与 sec-ch-ua 自相矛盾，
+# 一样会被判成异常客户端，所以版本从 playwright 自带的 browsers.json 里取。
+_FALLBACK_CHROME_MAJOR = "136"
+_UA_PLATFORM_TOKENS = {
+    "darwin": "Macintosh; Intel Mac OS X 10_15_7",
+    "win32": "Windows NT 10.0; Win64; x64",
+}
 
 # 抹掉 Playwright 的自动化指纹，否则抖音对无头浏览器返回空详情或要求滑块验证。
 _STEALTH_JS = """
@@ -47,7 +49,7 @@ window.chrome = {runtime: {}};
 """
 # 关闭自动化标记：去掉 --enable-automation，浏览器就不会挂上「受自动软件控制」横幅，
 # 也不再暴露 navigator.webdriver 的默认值。
-_LAUNCH_ARGS = ["--disable-blink-features=AutomationControlled"]
+_LAUNCH_ARGS = ["--disable-blink-features=AutomationControlled", "--lang=zh-CN"]
 _IGNORE_ARGS = ["--enable-automation"]
 
 PIP_INDEX = "https://mirrors.cloud.tencent.com/pypi/simple/"
@@ -103,18 +105,22 @@ def browsers_dir() -> Path:
     return Path.home() / ".cache" / "ms-playwright"
 
 
-def _expected_browsers() -> list[tuple[str, str]]:
-    """从 Playwright 自带的 browsers.json 读出当前版本需要的浏览器内核。"""
+def _manifest() -> dict:
+    """Playwright 自带的 browsers.json：内核版本与目录名都以它为准。"""
     spec = importlib.util.find_spec("playwright")
     if spec is None or not spec.origin:
-        return []
-    manifest = Path(spec.origin).parent / "driver" / "package" / "browsers.json"
+        return {}
+    path = Path(spec.origin).parent / "driver" / "package" / "browsers.json"
     try:
-        data = json.loads(manifest.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"))
     except Exception:  # noqa: BLE001
-        return []
+        return {}
+
+
+def _expected_browsers() -> list[tuple[str, str]]:
+    """从 browsers.json 读出当前版本需要的浏览器内核。"""
     expected = []
-    for item in data.get("browsers") or []:
+    for item in _manifest().get("browsers") or []:
         name = str(item.get("name") or "")
         revision = str(item.get("revision") or "")
         if not name.startswith("chromium") or not revision:
@@ -123,6 +129,29 @@ def _expected_browsers() -> list[tuple[str, str]]:
             continue
         expected.append((name, revision))
     return expected
+
+
+def _chromium_major() -> str:
+    """内核真实大版本号，用来拼 UA；读不到时退回常量。"""
+    for item in _manifest().get("browsers") or []:
+        if item.get("name") != "chromium":
+            continue
+        major = str(item.get("browserVersion") or "").split(".")[0]
+        if major.isdigit():
+            return major
+    return _FALLBACK_CHROME_MAJOR
+
+
+def user_agent(chrome_major: str | None = None) -> str:
+    """按当前系统与真实内核版本拼桌面版 Chrome 的 UA。
+
+    Windows 上必须给 Windows 的 UA：UA 说 mac、Client Hints 说 Windows
+    这种自相矛盾的特征，正是抖音风控最先抓的点。
+    """
+    token = _UA_PLATFORM_TOKENS.get(sys.platform, "X11; Linux x86_64")
+    major = chrome_major or _chromium_major()
+    return (f"Mozilla/5.0 ({token}) AppleWebKit/537.36 "
+            f"(KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36")
 
 
 def _browser_ready() -> bool:
@@ -278,7 +307,7 @@ def _first_url(text: str) -> str | None:
 
 def _follow_redirect(url: str) -> str:
     """短链（v.douyin.com/xxx）跟到最终地址。"""
-    request = urllib.request.Request(url, headers={"User-Agent": UA})
+    request = urllib.request.Request(url, headers={"User-Agent": user_agent()})
     try:
         with urllib.request.urlopen(request, timeout=20) as response:
             return response.geturl()
@@ -342,10 +371,15 @@ def _detail_via_browser(aweme_id: str) -> dict:
     play = _start_playwright()
     browser = _launch_chromium(play)
     try:
+        # UA 里的 Chrome 版本用真实内核版本，避免和 sec-ch-ua 自相矛盾
+        major = str(getattr(browser, "version", "") or "").split(".")[0]
+        ua = user_agent(major or None)
         context = browser.new_context(
-            user_agent=UA,
+            user_agent=ua,
             viewport={"width": 1440, "height": 900},
             locale="zh-CN",
+            timezone_id="Asia/Shanghai",
+            extra_http_headers={"Accept-Language": "zh-CN,zh;q=0.9"},
         )
         context.add_init_script(_STEALTH_JS)
         page = context.new_page()
@@ -420,7 +454,7 @@ def _download(urls: list[str], target: Path) -> Path:
     last: Exception | None = None
     for index, url in enumerate(urls[:4]):
         request = urllib.request.Request(url, headers={
-            "User-Agent": UA,
+            "User-Agent": user_agent(),
             "Referer": "https://www.douyin.com/",
         })
         try:
