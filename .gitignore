@@ -12,10 +12,8 @@ __pycache__/
 .venv/
 
 # 构建产物
-build_lite/
-dist_lite/
-build_v*/
-dist_v*/
+build_*/
+dist_*/
 build_windows/
 release_windows/
 .pyinstaller-cache/
