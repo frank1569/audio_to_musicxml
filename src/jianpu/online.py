@@ -517,7 +517,11 @@ def _detail_via_browser(aweme_id: str) -> dict:
 
 
 def _flatten_urls(music: dict) -> list[str]:
-    """分享页的 play_url 既可能是 {url_list: [...]} 也可能是字符串列表。"""
+    """分享页的 play_url 既可能是 {url_list: [...]} 也可能是字符串列表。
+
+    部分音乐（尤其「剪辑版」/原创音频）play_url 里只有 url_key，url_list 是空的，
+    但 extra.original_song_url 会给出同一段音频的直链，这里作为兜底。
+    """
     play = music.get("play_url") or {}
     if isinstance(play, dict):
         urls = play.get("url_list") or []
@@ -530,6 +534,17 @@ def _flatten_urls(music: dict) -> list[str]:
         extra = music.get(key)
         if isinstance(extra, dict):
             urls.extend(u for u in (extra.get("url_list") or []) if isinstance(u, str))
+    if not urls:
+        extra = music.get("extra")
+        if isinstance(extra, str):
+            with contextlib.suppress(ValueError, TypeError):
+                extra = json.loads(extra)
+        if isinstance(extra, dict):
+            for key in ("original_song_url", "original_audio_url", "audio_url"):
+                url = extra.get(key)
+                if isinstance(url, str) and url.startswith("http"):
+                    urls.append(url)
+                    break
     return urls
 
 
@@ -566,8 +581,15 @@ def _download(urls: list[str], target: Path) -> Path:
                             emit("正在下载 BGM…", 0.6 + 0.35 * min(1.0, done / total))
                         else:
                             emit(f"正在下载 BGM…（{done // 1048576} MB）")
-                part.replace(target)
-                return target
+                # 剪辑版音乐的直链常是 audio/mp4（m4a），按容器改名，别硬叫 mp3
+                final = target
+                if target.suffix.lower() == ".mp3":
+                    with part.open("rb") as handle:
+                        head = handle.read(12)
+                    if len(head) >= 8 and head[4:8] == b"ftyp":
+                        final = _unique_path(target.parent, target.stem, ".m4a")
+                part.replace(final)
+                return final
         except Exception as exc:  # noqa: BLE001
             last = exc
             emit(f"第 {index + 1} 个音源不可用，换下一个…")
@@ -762,10 +784,10 @@ def _fetch_douyin(text: str, out_dir: Path | None) -> dict:
     name = _safe_name(f"{label} - {author}" if author and author not in label else label, aweme_id)
     target = _unique_path(folder, name, ".mp3")
 
-    _download(urls, target)
+    saved = _download(urls, target)
     emit("完成", 1.0)
     return {
-        "audio": str(target),
+        "audio": str(saved),
         "title": title or desc or aweme_id,
         "author": author,
         "music_author": music.get("author") or "",
